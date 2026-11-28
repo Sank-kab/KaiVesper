@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "console_titles.h"
 #include "raw_inflate.h"
+#include "tiny_jpeg.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -170,29 +171,30 @@ static bool extract_nacp_title(NacpStruct* nacp, bool set_ok, NacpLanguageEntry*
 
 #define CTRL_BUF_SIZE (512u * 1024u) /* 512 KiB: fits Switch 2 >128KB 256x256 icons + 16KB NACP */
 
-static bool fetch_control_data(u64 tid, NsApplicationControlData* ctrl, size_t ctrl_sz, FILE* logf) {
+static bool fetch_control_data(u64 tid, NsApplicationControlData* ctrl, size_t ctrl_sz, u64* out_actual, FILE* logf) {
     u64 actual = 0;
     u32 unk = 0;
+    if (out_actual) *out_actual = 0;
     Result r1 = nsGetApplicationControlData(NsApplicationControlSource_Storage, tid, ctrl, ctrl_sz, &actual);
-    if (R_SUCCEEDED(r1) && actual >= sizeof(NacpStruct)) return true;
+    if (R_SUCCEEDED(r1) && actual >= sizeof(NacpStruct)) { if (out_actual) *out_actual = actual; return true; }
 
     Result r2 = nsGetApplicationControlData2(NsApplicationControlSource_Storage, tid, ctrl, ctrl_sz, 0, 0, &actual, &unk);
-    if (R_SUCCEEDED(r2) && actual >= sizeof(NacpStruct)) return true;
+    if (R_SUCCEEDED(r2) && actual >= sizeof(NacpStruct)) { if (out_actual) *out_actual = actual; return true; }
 
     Result r2b = nsGetApplicationControlData2(NsApplicationControlSource_Storage, tid, ctrl, ctrl_sz, 1, 0, &actual, &unk);
-    if (R_SUCCEEDED(r2b) && actual >= sizeof(NacpStruct)) return true;
+    if (R_SUCCEEDED(r2b) && actual >= sizeof(NacpStruct)) { if (out_actual) *out_actual = actual; return true; }
 
     Result r3 = nsGetApplicationControlData2(NsApplicationControlSource_Storage, tid, ctrl, ctrl_sz, 0, 1, &actual, &unk);
-    if (R_SUCCEEDED(r3) && actual >= sizeof(NacpStruct)) return true;
+    if (R_SUCCEEDED(r3) && actual >= sizeof(NacpStruct)) { if (out_actual) *out_actual = actual; return true; }
 
     Result r4 = nsGetApplicationControlData2(NsApplicationControlSource_Storage, tid, ctrl, ctrl_sz, 0xFF, 0, &actual, &unk);
-    if (R_SUCCEEDED(r4) && actual >= sizeof(NacpStruct)) return true;
+    if (R_SUCCEEDED(r4) && actual >= sizeof(NacpStruct)) { if (out_actual) *out_actual = actual; return true; }
 
     Result r5 = nsGetApplicationControlData(NsApplicationControlSource_CacheOnly, tid, ctrl, ctrl_sz, &actual);
-    if (R_SUCCEEDED(r5) && actual >= sizeof(NacpStruct)) return true;
+    if (R_SUCCEEDED(r5) && actual >= sizeof(NacpStruct)) { if (out_actual) *out_actual = actual; return true; }
 
     Result r6 = nsGetApplicationControlData2(NsApplicationControlSource_CacheOnly, tid, ctrl, ctrl_sz, 1, 0, &actual, &unk);
-    if (R_SUCCEEDED(r6) && actual >= sizeof(NacpStruct)) return true;
+    if (R_SUCCEEDED(r6) && actual >= sizeof(NacpStruct)) { if (out_actual) *out_actual = actual; return true; }
 
     if (logf) {
         fprintf(logf, "  [MISS] %016llx: Data(S)=0x%x D2(S,0,0)=0x%x D2(S,1,0)=0x%x D2(S,0,1)=0x%x D2(S,FF,0)=0x%x Data(C)=0x%x D2(C,1,0)=0x%x actual=0x%llx\n",
@@ -314,7 +316,16 @@ static bool save_host_prefs(const VesperConsoleCatalog* cat, char* err_buf, size
     return true;
 }
 
+void vesper_console_free(VesperConsoleCatalog* cat) {
+    if (!cat) return;
+    for (size_t i = 0; i < cat->count && i < VESPER_MAX_CONSOLE_TITLES; i++) {
+        free(cat->titles[i].icon_rgba);
+        cat->titles[i].icon_rgba = NULL;
+    }
+}
+
 void vesper_console_scan(VesperConsoleCatalog* out) {
+    vesper_console_free(out);
     memset(out, 0, sizeof(*out));
     load_host_prefs(out);
 
@@ -376,8 +387,31 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
 
     for (size_t i = 0; i < out->count; i++) {
         VesperConsoleTitle* t = &out->titles[i];
-        if (ctrl && fetch_control_data(t->title_id, ctrl, CTRL_BUF_SIZE, resolved[i] ? NULL : logf)) {
+        u64 actual_sz = 0;
+        if (ctrl && fetch_control_data(t->title_id, ctrl, CTRL_BUF_SIZE, &actual_sz, resolved[i] ? NULL : logf)) {
             t->logo_handling = (int8_t)ctrl->nacp.logo_handling;
+            uint64_t save_bytes = ctrl->nacp.user_account_save_data_size;
+            if (ctrl->nacp.user_account_save_data_size_max > save_bytes) {
+                save_bytes = ctrl->nacp.user_account_save_data_size_max;
+            }
+            t->save_mb  = (uint32_t)((save_bytes + (1024ULL * 1024ULL - 1)) / (1024ULL * 1024ULL));
+            t->cache_mb = (uint32_t)((ctrl->nacp.cache_storage_size + (1024ULL * 1024ULL - 1)) / (1024ULL * 1024ULL));
+            t->bcat_mb  = (uint32_t)((ctrl->nacp.bcat_delivery_cache_storage_size + (1024ULL * 1024ULL - 1)) / (1024ULL * 1024ULL));
+            t->temp_mb  = (uint32_t)((ctrl->nacp.temporary_storage_size + (1024ULL * 1024ULL - 1)) / (1024ULL * 1024ULL));
+            t->has_local_comm = (ctrl->nacp.local_communication_id[0] != 0);
+
+            if (t->logo_handling == 0 && t->save_mb >= 16) t->host_grade = 2;
+            else if (t->save_mb >= 4) t->host_grade = 1;
+            else t->host_grade = 0;
+
+            if (actual_sz > sizeof(NacpStruct) + 32) {
+                size_t icon_len = (size_t)(actual_sz - sizeof(NacpStruct));
+                if (icon_len > CTRL_BUF_SIZE - sizeof(NacpStruct)) {
+                    icon_len = CTRL_BUF_SIZE - sizeof(NacpStruct);
+                }
+                t->icon_rgba = vesper_jpeg_decode_thumb(ctrl->icon, icon_len, VESPER_ICON_SZ, VESPER_ICON_SZ);
+            }
+
             if (!resolved[i]) {
                 if (extract_nacp_title(&ctrl->nacp, set_ok, inflate_buf, t->name, sizeof(t->name))) {
                     resolved[i] = true;
@@ -473,6 +507,90 @@ bool vesper_console_select_host(VesperConsoleCatalog* cat, const VesperConsoleTi
         }
     }
     return true;
+}
+
+const VesperConsoleTitle* vesper_console_find(const VesperConsoleCatalog* cat, const char* title_id_str) {
+    if (!cat || !title_id_str || !title_id_str[0]) return NULL;
+    for (size_t i = 0; i < cat->count; i++) {
+        if (strcmp(cat->titles[i].title_id_str, title_id_str) == 0) {
+            return &cat->titles[i];
+        }
+    }
+    return NULL;
+}
+
+VesperCompatResult vesper_eval_host_compat(const VesperProfile* p, const VesperConsoleTitle* host, bool is_switch1) {
+    VesperCompatResult res;
+    res.level = 2;
+    snprintf(res.reason, sizeof(res.reason), "Host Ready");
+    if (!p) return res;
+
+    if (!host) {
+        res.level = 1;
+        snprintf(res.reason, sizeof(res.reason), "Select Host in Hosts tab");
+        return res;
+    }
+
+    /* Hard red checks */
+    if (host->is_switch1 != is_switch1) {
+        res.level = 0;
+        snprintf(res.reason, sizeof(res.reason), "Wrong Gen (%s vs %s)",
+                 is_switch1 ? "SW1" : "SW2", host->is_switch1 ? "SW1" : "SW2");
+        return res;
+    }
+    if (p->req_save_mb > 0 && host->save_mb == 0 && host->logo_handling >= 0) {
+        res.level = 0;
+        snprintf(res.reason, sizeof(res.reason), "Host has no Save quota");
+        return res;
+    }
+    if (p->req_cache_mb > 0 && host->cache_mb == 0 && host->logo_handling >= 0) {
+        res.level = 0;
+        snprintf(res.reason, sizeof(res.reason), "Needs Cache (%uMB)", (unsigned)p->req_cache_mb);
+        return res;
+    }
+
+    /* Amber checks (warnings / actionable notes) */
+    if (host->logo_handling == 1 && p->enabled_patch_count == 0 && p->has_exefs_dir) {
+        res.level = 1;
+        snprintf(res.reason, sizeof(res.reason), "Manual Logo: run Prep patch");
+        return res;
+    }
+    if (!is_switch1 && p->has_exefs_dir && !p->has_meta_bin) {
+        res.level = 1;
+        snprintf(res.reason, sizeof(res.reason), "No meta.bin: run Prep patch");
+        return res;
+    }
+    if (p->req_save_mb > 0 && host->save_mb > 0 && p->req_save_mb > host->save_mb) {
+        res.level = 1;
+        snprintf(res.reason, sizeof(res.reason), "Save %uMB > Host %uMB",
+                 (unsigned)p->req_save_mb, (unsigned)host->save_mb);
+        return res;
+    }
+    if (p->req_ldn && !host->has_local_comm && host->logo_handling >= 0) {
+        res.level = 1;
+        snprintf(res.reason, sizeof(res.reason), "SAC: ldn (no LocalComm)");
+        return res;
+    }
+    if (p->req_bcat_mb > 0 && host->bcat_mb == 0 && host->logo_handling >= 0) {
+        res.level = 1;
+        snprintf(res.reason, sizeof(res.reason), "SAC: bcat not in Host");
+        return res;
+    }
+    if (p->sac_special[0]) {
+        res.level = 1;
+        snprintf(res.reason, sizeof(res.reason), "SAC: %.44s", p->sac_special);
+        return res;
+    }
+
+    /* Green! */
+    if (host->logo_handling == 0) {
+        snprintf(res.reason, sizeof(res.reason), "Compatible (Auto Logo)");
+    } else if (host->logo_handling == 1 && p->enabled_patch_count > 0) {
+        snprintf(res.reason, sizeof(res.reason), "Compatible (Logo Patched)");
+    } else {
+        snprintf(res.reason, sizeof(res.reason), "Host Ready");
+    }
+    return res;
 }
 
 const char* vesper_console_lookup_name(const VesperConsoleCatalog* cat, const char* title_id_str) {

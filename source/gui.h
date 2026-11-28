@@ -10,6 +10,18 @@
 
 #define GUI_WIDTH  1280
 #define GUI_HEIGHT 720
+#define VESPER_VERSION_STR "0.3.1-beta"
+
+typedef struct {
+    bool open;
+    size_t selected_idx;
+} VesperPatchModal;
+
+typedef struct {
+    bool ok;
+    uint64_t free_bytes;
+    uint64_t total_bytes;
+} VesperSdSpace;
 
 typedef enum {
     TAB_LIBRARY = 0,
@@ -28,6 +40,7 @@ typedef enum {
 
 bool vesper_gui_init(void);
 void vesper_gui_exit(void);
+bool vesper_profile_is_live(const VesperResidentState* rs, const VesperProfile* p);
 
 void vesper_gui_render(KaiVesperTab active_tab,
                        const VesperKaihenCtx* kh,
@@ -35,6 +48,8 @@ void vesper_gui_render(KaiVesperTab active_tab,
                        const VesperSaveCtx* sv,
                        const VesperCatalog* cat,
                        const VesperConsoleCatalog* cc,
+                       const VesperSdSpace* sd_space,
+                       const VesperPatchModal* patch_modal,
                        size_t host_idx,
                        size_t prof_idx,
                        HostFilterMode host_filter,

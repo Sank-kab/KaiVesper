@@ -13,6 +13,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <switch.h>
+#include <sys/statvfs.h>
+
+static void query_sd_space(VesperSdSpace* out) {
+    memset(out, 0, sizeof(*out));
+    struct statvfs vfs;
+    if (statvfs("sdmc:/", &vfs) == 0 && vfs.f_blocks > 0) {
+        uint64_t bsz = vfs.f_frsize ? (uint64_t)vfs.f_frsize : (uint64_t)vfs.f_bsize;
+        out->free_bytes  = (uint64_t)vfs.f_bavail * bsz;
+        out->total_bytes = (uint64_t)vfs.f_blocks * bsz;
+        out->ok = true;
+    }
+}
 
 typedef struct {
     KaiVesperTab tab;
@@ -21,6 +33,7 @@ typedef struct {
     const VesperSaveCtx* sv;
     const VesperCatalog* cat;
     const VesperConsoleCatalog* cc;
+    const VesperSdSpace* sd_space;
     size_t host_idx;
     size_t prof_idx;
     HostFilterMode host_filter;
@@ -37,7 +50,7 @@ static void on_romfs_pack_progress(uint64_t done, uint64_t total,
     unsigned pct = (total > 0) ? (unsigned)((done * 100ULL) / total) : 100u;
     snprintf(msg, sizeof(msg), "Packing romfs.bin for '%s'... %u%% (%s / %s, %zu/%zu files)",
              c->prof_name, pct, sdone, stot, fdone, ftotal);
-    vesper_gui_render(c->tab, c->kh, c->rs, c->sv, c->cat, c->cc,
+    vesper_gui_render(c->tab, c->kh, c->rs, c->sv, c->cat, c->cc, c->sd_space, NULL,
                       c->host_idx, c->prof_idx, c->host_filter, c->ct_idx,
                       msg, TOAST_INFO, true);
 }
@@ -73,6 +86,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    VesperSdSpace sd_space;
+    query_sd_space(&sd_space);
+    VesperPatchModal patch_modal = {false, 0};
+    bool patches_dirty = false;
+
     vesper_console_scan(cc);
     vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str);
 
@@ -99,7 +117,7 @@ int main(int argc, char** argv) {
         kind = TOAST_WARN;
     }
 
-    vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, host_idx, prof_idx, host_filter, ct_idx, status, kind, false);
+    vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, kind, false);
 
     s32 prev_touch_count = 0;
 
@@ -143,6 +161,43 @@ int main(int argc, char** argv) {
             prev_touch_count = tstate.count;
         }
 
+        /* Mod & IPS Patch Manager modal input handling */
+        if (tab == TAB_LIBRARY && patch_modal.open) {
+            if (cat->host_count == 0 || host_idx >= cat->host_count ||
+                prof_idx >= cat->hosts[host_idx].profile_count) {
+                patch_modal.open = false;
+                dirty = true;
+                goto next_frame;
+            }
+            VesperProfile* mp = &cat->hosts[host_idx].profiles[prof_idx];
+            if (kDown & (HidNpadButton_B | HidNpadButton_Left | HidNpadButton_StickLLeft | HidNpadButton_L | HidNpadButton_R)) {
+                patch_modal.open = false;
+                dirty = true;
+            } else if (mp->patch_count > 0 && (kDown & (HidNpadButton_Down | HidNpadButton_StickLDown))) {
+                patch_modal.selected_idx = (patch_modal.selected_idx + 1) % mp->patch_count;
+                dirty = true;
+            } else if (mp->patch_count > 0 && (kDown & (HidNpadButton_Up | HidNpadButton_StickLUp))) {
+                patch_modal.selected_idx = (patch_modal.selected_idx == 0) ? (mp->patch_count - 1) : (patch_modal.selected_idx - 1);
+                dirty = true;
+            } else if (mp->patch_count > 0 && (kDown & HidNpadButton_A)) {
+                char perr[160] = {0};
+                if (vesper_toggle_patch(mp, patch_modal.selected_idx, perr, sizeof(perr))) {
+                    const VesperPatchFile* pf = &mp->patches[patch_modal.selected_idx];
+                    const char* fname = strrchr(pf->name, '/');
+                    fname = fname ? (fname + 1) : pf->name;
+                    patches_dirty = true;
+                    snprintf(status, sizeof(status), "Patch '%s' turned %s! Close & press [A] to apply.",
+                             fname, pf->enabled ? "ON" : "OFF");
+                    kind = pf->enabled ? TOAST_OK : TOAST_WARN;
+                } else {
+                    snprintf(status, sizeof(status), "Toggle patch failed: %.160s", perr);
+                    kind = TOAST_ERR;
+                }
+                dirty = true;
+            }
+            goto next_frame;
+        }
+
         /* L / R switch sidebar tabs */
         if (kDown & HidNpadButton_R) {
             tab = (KaiVesperTab)((tab + 1) % TAB_COUNT);
@@ -152,10 +207,15 @@ int main(int argc, char** argv) {
             dirty = true;
         }
 
-        /* Vertical navigation */
+        /* Vertical navigation & Right -> Patch Manager in Games */
         if (tab == TAB_LIBRARY && cat->host_count > 0 && cat->hosts[host_idx].profile_count > 0) {
             size_t count = cat->hosts[host_idx].profile_count;
-            if (kDown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
+            if (kDown & (HidNpadButton_Right | HidNpadButton_StickLRight)) {
+                patch_modal.open = true;
+                patch_modal.selected_idx = 0;
+                dirty = true;
+                goto next_frame;
+            } else if (kDown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
                 prof_idx = (prof_idx + 1) % count;
                 dirty = true;
             } else if (kDown & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
@@ -201,7 +261,7 @@ int main(int argc, char** argv) {
                 dirty = true;
             } else if (kDown & HidNpadButton_Y) {
                 snprintf(status, sizeof(status), "Scanning installed Switch 1 & Switch 2 titles...");
-                vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
+                vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
                 vesper_console_scan(cc);
                 vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str);
                 ct_idx = 0;
@@ -247,7 +307,7 @@ int main(int argc, char** argv) {
             dirty = true;
         } else if (kDown & HidNpadButton_B) {
             snprintf(status, sizeof(status), "Running read-only FS & Save check...");
-            vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
+            vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
             VesperFsDiscovery disc;
             bool fs_ok = vesper_fs_discover(&kh, &disc, false);
             size_t sv_files = 0;
@@ -272,6 +332,7 @@ int main(int argc, char** argv) {
             }
             dirty = true;
         } else if (kDown & HidNpadButton_Y) {
+            query_sd_space(&sd_space);
             vesper_console_scan(cc);
             vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str);
             vesper_fs_query_resident(&kh, &rs);
@@ -303,9 +364,9 @@ int main(int argc, char** argv) {
                         snprintf(saved_name, sizeof(saved_name), "%s", p->name);
 
                         snprintf(status, sizeof(status), "Scanning romfs/ for '%s' (first-time one-time pack)...", p->name);
-                        vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
+                        vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
 
-                        RomfsUiProgressCtx pctx = {tab, &kh, &rs, &sv, cat, cc, host_idx, prof_idx, host_filter, ct_idx, saved_name};
+                        RomfsUiProgressCtx pctx = {tab, &kh, &rs, &sv, cat, cc, &sd_space, host_idx, prof_idx, host_filter, ct_idx, saved_name};
                         if (!vesper_romfs_build_image(p->romfs_dir_mount, out_img, on_romfs_pack_progress, &pctx, err, sizeof(err))) {
                             snprintf(status, sizeof(status), "RomFS pack failed: %.190s", err);
                             kind = TOAST_ERR;
@@ -352,10 +413,27 @@ int main(int argc, char** argv) {
                     }
                 }
 
+                /* Quick Launch Host: pressing [A] on the already-ACTIVE game (when no patches changed) */
+                if (!patches_dirty && rs.installed && vesper_profile_is_live(&rs, p) && eff_tid != 0) {
+                    const char* hn = vesper_console_lookup_name(cc, eff_tid_str);
+                    snprintf(status, sizeof(status), "Requesting direct launch of %s...", hn ? hn : eff_tid_str);
+                    vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
+                    Result lrc = appletRequestLaunchApplication(eff_tid, NULL);
+                    if (R_SUCCEEDED(lrc)) {
+                        break;
+                    }
+                    snprintf(status, sizeof(status),
+                             "Direct launch unsupported here (0x%x) — press [+] & open %s from Home!",
+                             lrc, hn ? hn : eff_tid_str);
+                    kind = TOAST_WARN;
+                    dirty = true;
+                    goto next_frame;
+                }
+
                 /* Step 1: Per-profile save isolation swap (if enabled) */
                 if (sv.auto_swap_enabled && sv.user_count > 0) {
                     snprintf(status, sizeof(status), "Backing up & swapping saves for '%s'...", p->name);
-                    vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
+                    vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
                     char save_err[140] = {0};
                     if (!vesper_save_swap_profile(&sv, eff_tid, eff_tid_str, p->name, save_err, sizeof(save_err))) {
                         snprintf(status, sizeof(status), "Save swap aborted: %.160s ([-] to bypass)", save_err);
@@ -370,14 +448,15 @@ int main(int argc, char** argv) {
                     bool was_swap = false;
                     snprintf(status, sizeof(status), "%s '%s' in FS...",
                              rs.installed ? "Hot-swapping" : "Installing", p->name);
-                    vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
+                    vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
                     if (vesper_fs_install_or_swap(&kh, eff_tid, eff_tid_str, p, &was_swap, err, sizeof(err))) {
                         vesper_fs_query_resident(&kh, &rs);
+                        patches_dirty = false;
                         const char* hn = vesper_console_lookup_name(cc, eff_tid_str);
                         snprintf(status, sizeof(status),
-                                 "%s '%s' ready! Press [+] & launch %s!",
+                                 "%s '%s' ready! Press [A] again to Launch or [+] for Home (%s).",
                                  was_swap ? "HOT-SWAPPED!" : "READY!",
-                                 p->name,
+                                 p->display_name[0] ? p->display_name : p->name,
                                  hn ? hn : eff_tid_str);
                         kind = TOAST_OK;
                     } else {
@@ -403,7 +482,7 @@ int main(int argc, char** argv) {
 
             if (sv.auto_swap_enabled && sv.user_count > 0) {
                 snprintf(status, sizeof(status), "Restoring _stock save for %s...", h->title_id_str);
-                vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
+                vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
                 if (!vesper_save_swap_profile(&sv, h->title_id, h->title_id_str, "_stock", err, sizeof(err))) {
                     snprintf(status, sizeof(status), "Restore _stock save failed: %.180s", err);
                     kind = TOAST_ERR;
@@ -440,10 +519,12 @@ int main(int argc, char** argv) {
 
     next_frame:
         if (dirty) {
-            vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, host_idx, prof_idx, host_filter, ct_idx, status, kind, false);
+            vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, kind, false);
         }
     }
 
+    vesper_console_free(cc);
+    vesper_catalog_free(cat);
     free(cc);
     free(cat);
     vesper_save_exit(&sv);

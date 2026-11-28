@@ -477,6 +477,7 @@ static bool build_hotswap_region(uint64_t host_tid, const VesperProfile* prof,
         }
     }
     for (size_t i = 0; i < prof->patch_count && rec_count < MAX_HOTSWAP_RECS; i++) {
+        if (!prof->patches[i].enabled) continue;
         HotswapRec* r = &recs[rec_count++];
         snprintf(r->name, sizeof(r->name), "%s", prof->patches[i].name);
         snprintf(r->sd_path, sizeof(r->sd_path), "%s", prof->patches[i].sd_path);

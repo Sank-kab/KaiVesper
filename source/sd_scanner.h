@@ -13,8 +13,10 @@
 
 typedef struct {
     char name[VESPER_MAX_NAME];       /* e.g. exefs_patches/<BUILD_ID>.ips32 */
-    char sd_path[VESPER_MAX_PATH];    /* e.g. /ns2jb-modloader/contents/<TID>/games/<P>/exefs_patches/<ID>.ips32 */
+    char sd_path[VESPER_MAX_PATH];    /* e.g. /ns2jb-modloader/.../exefs_patches/<ID>.ips32 */
+    char mount_path[VESPER_MAX_PATH]; /* e.g. sdmc:/ns2jb-modloader/.../exefs_patches/<ID>.ips32 */
     uint64_t size;
+    bool enabled;                     /* false when file ends with .disabled */
 } VesperPatchFile;
 
 typedef struct {
@@ -24,9 +26,11 @@ typedef struct {
 } VesperExefsFile;
 
 typedef struct {
-    char name[VESPER_MAX_NAME];       /* profile folder name or "(direct)" */
-    char dir_path[VESPER_MAX_PATH];   /* /ns2jb-modloader/contents/<TID>/games/<P> */
-    char dir_mount[VESPER_MAX_PATH];  /* sdmc:/ns2jb-modloader/contents/<TID>/games/<P> */
+    char name[VESPER_MAX_NAME];          /* profile folder name or "(direct)" */
+    char display_name[VESPER_MAX_NAME];  /* clean display title from vesper.info, fallback to name */
+    char version[24];                    /* optional display version from vesper.info */
+    char dir_path[VESPER_MAX_PATH];      /* /ns2jb-modloader/contents/<TID>/games/<P> */
+    char dir_mount[VESPER_MAX_PATH];     /* sdmc:/ns2jb-modloader/contents/<TID>/games/<P> */
 
     bool has_exefs_nsp;
     char exefs_nsp_path[VESPER_MAX_PATH];
@@ -36,6 +40,7 @@ typedef struct {
     VesperExefsFile exefs_files[VESPER_MAX_EXEFS_FILES];
     size_t exefs_file_count;
     uint64_t exefs_dir_size;
+    bool has_meta_bin;
 
     bool has_romfs_bin;
     char romfs_bin_path[VESPER_MAX_PATH];
@@ -47,6 +52,19 @@ typedef struct {
 
     VesperPatchFile patches[VESPER_MAX_PATCHES];
     size_t patch_count;
+    size_t enabled_patch_count;
+
+    /* Optional metadata & Host compatibility info from vesper.info + icon.jpg */
+    uint32_t* icon_rgba;                 /* heap-allocated VESPER_ICON_SZ^2 RGBA8888, or NULL */
+    bool has_vesper_info;
+    uint32_t req_save_mb;
+    uint32_t req_cache_mb;
+    uint32_t req_bcat_mb;
+    uint32_t req_sys_res_mb;
+    bool req_ldn;
+    bool req_nfc;
+    char sac_special[96];
+
     bool ok;
 } VesperProfile;
 
@@ -66,6 +84,12 @@ typedef struct {
 /* Scans sdmc:/ns2jb-modloader/contents/<HOST_TITLE_ID>/games/<PROFILE>/
  * plus universal sdmc:/ns2jb-modloader/sw1/<PROFILE>/ and sw2/<PROFILE>/ bound to selected hosts. */
 int vesper_scan_sd(VesperCatalog* out, const char* sw1_host_tid, const char* sw2_host_tid);
+
+/* Frees any heap-allocated icon thumbnails owned by the catalog. */
+void vesper_catalog_free(VesperCatalog* cat);
+
+/* Toggles an IPS/IPS32 patch ON <-> OFF on microSD by renaming (.ips32 <-> .ips32.disabled). */
+bool vesper_toggle_patch(VesperProfile* prof, size_t patch_idx, char* err_buf, size_t err_len);
 
 /* Formats a byte count into a human-readable string like "15.6 GB" or "4.2 MB". */
 void vesper_fmt_size(uint64_t bytes, char* buf, size_t buf_len);

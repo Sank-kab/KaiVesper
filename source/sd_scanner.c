@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "sd_scanner.h"
+#include "pchtxt.h"
+#include "tiny_jpeg.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -74,7 +76,89 @@ static bool dir_has_any_entry(const char* path) {
 static int cmp_profiles(const void* a, const void* b) {
     const VesperProfile* pa = (const VesperProfile*)a;
     const VesperProfile* pb = (const VesperProfile*)b;
-    return strcmp(pa->name, pb->name);
+    const unsigned char* sa = (const unsigned char*)(pa->display_name[0] ? pa->display_name : pa->name);
+    const unsigned char* sb = (const unsigned char*)(pb->display_name[0] ? pb->display_name : pb->name);
+    while (*sa && *sb) {
+        int ca = tolower(*sa++);
+        int cb = tolower(*sb++);
+        if (ca != cb) return ca - cb;
+    }
+    return tolower(*sa) - tolower(*sb);
+}
+
+static void sanitize_ascii_line(const char* src, char* dst, size_t dst_len) {
+    size_t out = 0;
+    const unsigned char* p = (const unsigned char*)src;
+    while (*p && out + 1 < dst_len) {
+        if (*p >= 32 && *p <= 126) {
+            dst[out++] = (char)*p++;
+        } else if (p[0] == 0xC2 && (p[1] == 0xAE || p[1] == 0xA9)) {
+            p += 2;
+        } else if (p[0] == 0xE2 && p[1] == 0x84 && p[2] == 0xA2) {
+            p += 3;
+        } else if (p[0] == 0xE2 && p[1] == 0x80 && (p[2] == 0x99 || p[2] == 0x98)) {
+            dst[out++] = '\'';
+            p += 3;
+        } else if (p[0] == 0xE2 && p[1] == 0x80 && (p[2] == 0x93 || p[2] == 0x94)) {
+            dst[out++] = '-';
+            p += 3;
+        } else if (p[0] == 0xC3 && p[1] >= 0x80 && p[1] <= 0xBF) {
+            static const char LATIN1[65] =
+                "AAAAAAECEEEEIIIIDNOOOOOxOUUUUYPs"
+                "aaaaaaeceeeeiiiionooooo/ouuuuypy";
+            dst[out++] = LATIN1[p[1] - 0x80];
+            p += 2;
+        } else if ((*p & 0xE0) == 0xC0 && p[1]) {
+            p += 2;
+        } else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) {
+            p += 3;
+        } else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+            p += 4;
+        } else {
+            p++;
+        }
+    }
+    while (out > 0 && dst[out - 1] == ' ') out--;
+    dst[out] = '\0';
+}
+
+static void parse_vesper_info(VesperProfile* prof, const char* info_path) {
+    FILE* f = fopen(info_path, "r");
+    if (!f) return;
+    prof->has_vesper_info = true;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ')) line[--n] = '\0';
+        char* eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char* k = line;
+        const char* v = eq + 1;
+        if (!v[0]) continue;
+        if (strcmp(k, "title") == 0) {
+            char clean[VESPER_MAX_NAME];
+            sanitize_ascii_line(v, clean, sizeof(clean));
+            if (clean[0]) snprintf(prof->display_name, sizeof(prof->display_name), "%s", clean);
+        } else if (strcmp(k, "version") == 0) {
+            sanitize_ascii_line(v, prof->version, sizeof(prof->version));
+        } else if (strcmp(k, "save_mb") == 0) {
+            prof->req_save_mb = (uint32_t)strtoul(v, NULL, 10);
+        } else if (strcmp(k, "cache_mb") == 0) {
+            prof->req_cache_mb = (uint32_t)strtoul(v, NULL, 10);
+        } else if (strcmp(k, "bcat_mb") == 0) {
+            prof->req_bcat_mb = (uint32_t)strtoul(v, NULL, 10);
+        } else if (strcmp(k, "sys_res_mb") == 0) {
+            prof->req_sys_res_mb = (uint32_t)strtoul(v, NULL, 10);
+        } else if (strcmp(k, "ldn") == 0) {
+            prof->req_ldn = (atoi(v) != 0);
+        } else if (strcmp(k, "nfc") == 0) {
+            prof->req_nfc = (atoi(v) != 0);
+        } else if (strcmp(k, "sac_special") == 0) {
+            sanitize_ascii_line(v, prof->sac_special, sizeof(prof->sac_special));
+        }
+    }
+    fclose(f);
 }
 
 static int cmp_hosts(const void* a, const void* b) {
@@ -110,6 +194,7 @@ static void scan_exefs_dir(VesperProfile* prof, const char* mount_dir, const cha
                 snprintf(ef->name, sizeof(ef->name), "__meta.bin");
                 snprintf(ef->sd_path, sizeof(ef->sd_path), "%s/%s", rel_dir, ent->d_name);
                 ef->size = (uint64_t)st.st_size;
+                prof->has_meta_bin = true;
             }
             continue;
         }
@@ -130,6 +215,36 @@ static void scan_exefs_dir(VesperProfile* prof, const char* mount_dir, const cha
     prof->has_exefs_dir = (prof->exefs_file_count > 0);
 }
 
+static void convert_pchtxt_tree(const char* mount_dir, int depth) {
+    DIR* d = opendir(mount_dir);
+    if (!d) return;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (is_ignored(ent->d_name)) continue;
+        char full[VESPER_MAX_PATH];
+        snprintf(full, sizeof(full), "%s/%s", mount_dir, ent->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (depth < 2) convert_pchtxt_tree(full, depth + 1);
+        } else if (S_ISREG(st.st_mode) && ends_with_ci(ent->d_name, ".pchtxt")) {
+            if (depth == 0) {
+                /* Loose exefs_patches/MyMod.pchtxt -> exefs_patches/MyMod/<nsobid>.ips32
+                 * so multiple .pchtxt mods for the same Build ID never overwrite each other! */
+                size_t nl = strlen(ent->d_name);
+                size_t stem_len = (nl > 7) ? (nl - 7) : nl;
+                char sub_dir[VESPER_MAX_PATH];
+                snprintf(sub_dir, sizeof(sub_dir), "%s/%.*s", mount_dir, (int)stem_len, ent->d_name);
+                vesper_pchtxt_convert_to_ips32(full, sub_dir, NULL, 0);
+            } else {
+                /* Already inside a mod subfolder (e.g. exefs_patches/60fps/1.6.0.pchtxt) -> output right there */
+                vesper_pchtxt_convert_to_ips32(full, mount_dir, NULL, 0);
+            }
+        }
+    }
+    closedir(d);
+}
+
 static void scan_patches_dir(VesperProfile* prof, const char* mount_dir, const char* rel_dir, const char* prefix) {
     DIR* d = opendir(mount_dir);
     if (!d) return;
@@ -146,11 +261,18 @@ static void scan_patches_dir(VesperProfile* prof, const char* mount_dir, const c
             snprintf(sub_rel, sizeof(sub_rel), "%s/%s", rel_dir, ent->d_name);
             snprintf(sub_pre, sizeof(sub_pre), "%s/%s", prefix, ent->d_name);
             scan_patches_dir(prof, full, sub_rel, sub_pre);
-        } else if (S_ISREG(st.st_mode) && (ends_with_ci(ent->d_name, ".ips") || ends_with_ci(ent->d_name, ".ips32"))) {
-            VesperPatchFile* pf = &prof->patches[prof->patch_count++];
-            snprintf(pf->name, sizeof(pf->name), "%s/%s", prefix, ent->d_name);
-            snprintf(pf->sd_path, sizeof(pf->sd_path), "%s/%s", rel_dir, ent->d_name);
-            pf->size = (uint64_t)st.st_size;
+        } else if (S_ISREG(st.st_mode)) {
+            bool is_en = ends_with_ci(ent->d_name, ".ips") || ends_with_ci(ent->d_name, ".ips32");
+            bool is_dis = ends_with_ci(ent->d_name, ".ips.disabled") || ends_with_ci(ent->d_name, ".ips32.disabled");
+            if (is_en || is_dis) {
+                VesperPatchFile* pf = &prof->patches[prof->patch_count++];
+                snprintf(pf->name, sizeof(pf->name), "%s/%s", prefix, ent->d_name);
+                snprintf(pf->sd_path, sizeof(pf->sd_path), "%s/%s", rel_dir, ent->d_name);
+                snprintf(pf->mount_path, sizeof(pf->mount_path), "%s", full);
+                pf->size = (uint64_t)st.st_size;
+                pf->enabled = is_en;
+                if (is_en) prof->enabled_patch_count++;
+            }
         }
     }
     closedir(d);
@@ -159,6 +281,7 @@ static void scan_patches_dir(VesperProfile* prof, const char* mount_dir, const c
 static bool scan_profile_dir(VesperProfile* prof, const char* name, const char* mount_dir, const char* rel_dir) {
     memset(prof, 0, sizeof(*prof));
     snprintf(prof->name, sizeof(prof->name), "%s", name);
+    snprintf(prof->display_name, sizeof(prof->display_name), "%s", name);
     snprintf(prof->dir_path, sizeof(prof->dir_path), "%s", rel_dir);
     snprintf(prof->dir_mount, sizeof(prof->dir_mount), "%s", mount_dir);
 
@@ -198,11 +321,18 @@ static bool scan_profile_dir(VesperProfile* prof, const char* name, const char* 
     char patch_mount[VESPER_MAX_PATH], patch_rel[VESPER_MAX_PATH];
     snprintf(patch_mount, sizeof(patch_mount), "%s/exefs_patches", mount_dir);
     snprintf(patch_rel, sizeof(patch_rel), "%s/exefs_patches", rel_dir);
+    convert_pchtxt_tree(patch_mount, 0);
     scan_patches_dir(prof, patch_mount, patch_rel, "exefs_patches");
 
     prof->ok = prof->has_exefs_nsp || prof->has_exefs_dir ||
                prof->has_romfs_bin || prof->has_romfs_dir ||
                prof->patch_count > 0;
+    if (prof->ok) {
+        snprintf(p, sizeof(p), "%s/vesper.info", mount_dir);
+        parse_vesper_info(prof, p);
+        snprintf(p, sizeof(p), "%s/icon.jpg", mount_dir);
+        prof->icon_rgba = vesper_jpeg_load_file_thumb(p, VESPER_ICON_SZ, VESPER_ICON_SZ);
+    }
     return prof->ok;
 }
 
@@ -247,8 +377,13 @@ static void scan_universal_folder(VesperCatalog* out, const char* sub, const cha
 
         if (!scan_profile_dir(tmp_prof, ent->d_name, pm, pr)) continue;
         if (!host) host = find_or_add_host(out, host_tid);
-        if (!host || host->profile_count >= VESPER_MAX_PROFILES) break;
+        if (!host || host->profile_count >= VESPER_MAX_PROFILES) {
+            free(tmp_prof->icon_rgba);
+            tmp_prof->icon_rgba = NULL;
+            break;
+        }
         host->profiles[host->profile_count++] = *tmp_prof;
+        tmp_prof->icon_rgba = NULL;
     }
     free(tmp_prof);
     closedir(d);
@@ -258,7 +393,18 @@ static void scan_universal_folder(VesperCatalog* out, const char* sub, const cha
     }
 }
 
+void vesper_catalog_free(VesperCatalog* cat) {
+    if (!cat) return;
+    for (size_t hi = 0; hi < cat->host_count && hi < VESPER_MAX_HOSTS; hi++) {
+        for (size_t pi = 0; pi < cat->hosts[hi].profile_count && pi < VESPER_MAX_PROFILES; pi++) {
+            free(cat->hosts[hi].profiles[pi].icon_rgba);
+            cat->hosts[hi].profiles[pi].icon_rgba = NULL;
+        }
+    }
+}
+
 int vesper_scan_sd(VesperCatalog* out, const char* sw1_host_tid, const char* sw2_host_tid) {
+    vesper_catalog_free(out);
     memset(out, 0, sizeof(*out));
     char contents_dir[VESPER_MAX_PATH];
     snprintf(contents_dir, sizeof(contents_dir), "%s/contents", SD_ROOT_MOUNT);
@@ -340,6 +486,52 @@ int vesper_scan_sd(VesperCatalog* out, const char* sw1_host_tid, const char* sw2
         qsort(out->hosts, out->host_count, sizeof(VesperHost), cmp_hosts);
     }
     return 0;
+}
+
+bool vesper_toggle_patch(VesperProfile* prof, size_t patch_idx, char* err_buf, size_t err_len) {
+    if (!prof || patch_idx >= prof->patch_count) {
+        if (err_buf && err_len) snprintf(err_buf, err_len, "Invalid patch index.");
+        return false;
+    }
+    VesperPatchFile* pf = &prof->patches[patch_idx];
+    char new_mount[VESPER_MAX_PATH];
+    char new_sd[VESPER_MAX_PATH];
+    char new_name[VESPER_MAX_NAME];
+
+    if (pf->enabled) {
+        snprintf(new_mount, sizeof(new_mount), "%s.disabled", pf->mount_path);
+        snprintf(new_sd, sizeof(new_sd), "%s.disabled", pf->sd_path);
+        snprintf(new_name, sizeof(new_name), "%s.disabled", pf->name);
+    } else {
+        const size_t suf = 9; /* strlen(".disabled") */
+        size_t ml = strlen(pf->mount_path);
+        size_t sl = strlen(pf->sd_path);
+        size_t nl = strlen(pf->name);
+        if (ml <= suf || !ends_with_ci(pf->mount_path, ".disabled")) {
+            if (err_buf && err_len) snprintf(err_buf, err_len, "Unexpected disabled patch filename.");
+            return false;
+        }
+        snprintf(new_mount, sizeof(new_mount), "%.*s", (int)(ml - suf), pf->mount_path);
+        snprintf(new_sd, sizeof(new_sd), "%.*s", (int)(sl > suf ? sl - suf : sl), pf->sd_path);
+        snprintf(new_name, sizeof(new_name), "%.*s", (int)(nl > suf ? nl - suf : nl), pf->name);
+    }
+
+    if (rename(pf->mount_path, new_mount) != 0) {
+        if (err_buf && err_len) snprintf(err_buf, err_len, "rename() failed on microSD.");
+        return false;
+    }
+
+    snprintf(pf->mount_path, sizeof(pf->mount_path), "%s", new_mount);
+    snprintf(pf->sd_path, sizeof(pf->sd_path), "%s", new_sd);
+    snprintf(pf->name, sizeof(pf->name), "%s", new_name);
+    pf->enabled = !pf->enabled;
+
+    size_t en = 0;
+    for (size_t i = 0; i < prof->patch_count; i++) {
+        if (prof->patches[i].enabled) en++;
+    }
+    prof->enabled_patch_count = en;
+    return true;
 }
 
 void vesper_fmt_size(uint64_t bytes, char* buf, size_t buf_len) {

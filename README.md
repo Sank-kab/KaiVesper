@@ -32,16 +32,18 @@ Pairs seamlessly with **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-P
 
 - **4-Tab Native Console UI (1280×720, Touch + Controller):**
   - **Games:**
-    - Browse prepared Switch 2 (`SW2`) and Switch 1 (`SW1`) profiles.
-    - One-press cold install into `FS` on first load, followed by **instant zero-reboot Hot-Swapping** between games within the same `kaiHEN` session.
-    - Supports packed `exefs.nsp` + `romfs.bin`, loose unencrypted `exefs/` (automatically preserving the Host's signed `main.npdm` while dynamically merging unsigned `META` `SystemResourceSize` and `MainThreadStackSize` from `exefs/meta.bin` in RAM and stubbing unused Host `subsdk*` modules), loose `romfs/` (auto-packed once into `romfs.bin` directly on-console with live progress!), and `exefs_patches/*.ips` / `.ips32`.
+    - Browse prepared Switch 2 (`SW2`) and Switch 1 (`SW1`) profiles with **real cover art (`icon.jpg`)** and **clean display titles / versions (`vesper.info`)**.
+    - **Host Compatibility Traffic Light (Green / Amber / Red):** compares each game's `vesper.info` (`SAC` services, save/cache quota, `meta.bin`, IPS patches) against your active Host's real `NACP` capabilities.
+    - One-press cold install into `FS` on first load, followed by **instant zero-reboot Hot-Swapping** between games within the same `kaiHEN` session — and press **`[A]`** a second time on an `ACTIVE` game to **Quick Launch** your Host directly!
+    - **Built-in Mod & IPS Patch Manager (`>`):** toggle individual `.ips` / `.ips32` mods **ON / OFF** right on Switch 2 (`.ips32` ↔ `.ips32.disabled`), plus an **automatic on-console `.pchtxt → .ips32` compiler** (just drop IPSwitch `.pchtxt` mods inside `exefs_patches/`!).
+    - Supports packed `exefs.nsp` + `romfs.bin`, loose unencrypted `exefs/` (preserving the Host's signed `main.npdm` while dynamically merging unsigned `META` `SystemResourceSize` and `MainThreadStackSize` from `exefs/meta.bin` in RAM and stubbing unused Host `subsdk*` modules), loose `romfs/` (auto-packed once into `romfs.bin` directly on-console with live progress!), and `exefs_patches/` (`.ips`, `.ips32`, `.pchtxt`).
   - **Hosts:**
-    - Automatically enumerates installed Switch 1 (`01...`) and Switch 2 (`04...`) applications on your console (including FW 20/21+ compressed NACP titles and large Switch 2 control data).
-    - Displays **`Auto Logo`** vs **`Manual Logo (Prep auto-fix)`** next to each title (`KaiVesper-Prep` automatically injects a `FinishStartupLogo` micro-patch so Manual Logo Hosts also dismiss startup logos cleanly).
+    - Automatically enumerates installed Switch 1 (`01...`) and Switch 2 (`04...`) applications on your console with their **real console icons** (including FW 20/21+ compressed NACP titles and large Switch 2 control data).
+    - **Host Quality Traffic Light (Green / Amber / Red):** grades every installed title (`Best Host` / `Manual Logo (Prep OK)` / `Limited`) and displays its real `NACP` capabilities (`Auto Logo`, `Save MB`, `Cache`, `LDN`, `BCAT`).
     - Pressing **`[A]`** selects your active `SW1` or `SW2` Host, persists it to `sdmc:/vesper/hosts.cfg`, and automatically creates the required folders on your microSD.
   - **Saves & System:**
     - **Same-Account Save Isolation:** automatically backs up and swaps `save:/` per profile on the same Switch 2 account, with atomic rename verification and a permanent, never-overwritten `_stock_initial_backup` on `sdmc:/vesper/saves/`.
-    - Switch between console user accounts (`[ZL]` / `[ZR]`) and run a safe **read-only FS & Save diagnostic check (`[B]`)**.
+    - **System Health & Diagnostics:** displays KaiVesper version, `kaiHEN` & `FS Engine` status, **MicroSD free / total space**, library health counts (`SW2 | SW1 | meta.bin | IPS | icons`), account switching (`[ZL]` / `[ZR]`), and a safe **read-only FS & Save check (`[B]`)**.
   - **Guide:** Built-in quick-start guide directly inside the app.
 
 ---
@@ -87,7 +89,8 @@ Pairs seamlessly with **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-P
 | :--- | :--- |
 | **`L` / `R`** (or Touch sidebar) | Switch tabs (**Games**, **Hosts**, **Saves & System**, **Guide**) |
 | **D-Pad / Left Stick / Touch** | Navigate game or host rows |
-| **`A`** | Load / Hot-Swap game *(Games)* · Set active SW1/SW2 Host *(Hosts)* · Toggle Auto Save-Swap *(Saves)* |
+| **`A`** | Load / Hot-Swap game — press again when `ACTIVE` to **Quick Launch** Host *(Games)* · Set active SW1/SW2 Host *(Hosts)* · Toggle Auto Save-Swap *(Saves)* |
+| **Right (`>`)** | Open **Mod & IPS Patch Manager** for the highlighted game (`A` toggles ON/OFF, `B` closes) *(Games)* |
 | **`X`** | Return to Stock Mode without reboot *(Games)* · Filter `All / SW1 / SW2` *(Hosts)* |
 | **`ZR`** | Switch between SW1 / SW2 Host containers *(Games)* · Switch user account *(Saves)* |
 | **`ZL`** | Switch user account |
