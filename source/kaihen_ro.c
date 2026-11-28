@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "kaihen_ro.h"
+#include "kaihen_lfs.h"
 
 #include <kaihen.h>
 #include <stdlib.h>
@@ -39,10 +40,11 @@ Result vesper_kaihen_open(VesperKaihenCtx* ctx) {
         .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
         .out_handles = &ctx->fs_proc);
     if (R_FAILED(rc)) {
-        /* kaiHEN is running, but does not have the switch2-modbridge FS helper patches */
+        /* Stock kaiHEN (no custom ro:dmnt FS helpers) — check for 20261128+ built-in LayeredFS! */
         ctx->open = true;
         ctx->has_fs_helpers = false;
-        return rc;
+        ctx->has_native_lfs = vesper_kaihen_lfs_available();
+        return ctx->has_native_lfs ? 0 : rc;
     }
 
     rc = henGetFilesystemRoot(&ctx->hen, &ctx->fs_root);

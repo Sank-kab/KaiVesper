@@ -1,6 +1,6 @@
 # KaiVesper
 
-**Native Switch 2 hbmenu application (`kaivesper.nro`) for patched kaiHEN** — by **sank-kab** *(Beta)*
+**Native Switch 2 hbmenu application (`kaivesper.nro`) for `kaiHEN 20261128.1+` Built-in LayeredFS & legacy patched `kaiHEN`** — by **sank-kab** *(v0.4.0-beta)*
 
 > [!CAUTION]
 > ### Anti-Piracy & Legal Disclaimer
@@ -17,6 +17,13 @@
 > - While KaiVesper does **not** write to NAND system partitions, **beta homebrew software can crash, freeze, corrupt save data, trigger unexpected system errors, or potentially render your console unstable or unusable ("brick")** if misused or combined with incompatible firmware/homebrew.
 > - Always maintain independent backups of your important save data and microSD card. Never use your primary Nintendo Account online while running homebrew modifications.
 > - This software is provided **"AS IS"**, without warranty of any kind, express or implied, as detailed in the GPL-2.0 license. The author (`sank-kab`) assumes **zero liability** for any console damage, bricking, ban, or data loss.
+
+
+> [!IMPORTANT]
+> ### Upgrading to `v0.4.0-beta` (`kaiHEN 20261128.1+`) — Re-Patch Your Existing SD Games!
+> If you are upgrading from `v0.3.x` (`kaiHEN 20261117.1`), please follow these two steps before launching games:
+> 1. **Re-patch existing SD games** in **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-Prep)** using 1-click **`Patch Existing SD Games`** (MicroSD reader or Switch 2 USB / OunceMTP). This pre-bakes `FinishStartupLogo` and `MountTemporaryStorage -> RamDisk` directly into `exefs/sdk` for full compatibility with `kaiHEN 20261128.1+` (without re-copying `romfs.bin`).
+> 2. **Use KaiVesper-patched `kaiHEN 20261128.1`** (built with 1 click in KaiVesper-Prep → **`Patch & Build kaiHEN 20261128.1 (LFS + meta.bin)`**), which adds **`exefs/meta.bin` auto-merge**, **`DirectRomfs`** instant whole-image `romfs.bin` mounting (bypassing stock `kaiHEN`'s ~10,000-file / 6 MiB / 10s limit on large games), and **loose-`exefs/` IPS support**. Reboot your Switch 2 once if an older `kaiHEN` ran since last boot.
 
 ---
 
@@ -120,15 +127,20 @@ Pairs seamlessly with **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-P
 
 ---
 
-## Building Patched `kaiHEN` (`ro:dmnt` FS Helpers)
+## `kaiHEN 20261128.1+` Built-in LayeredFS Setup (Recommended)
 
-On-console FS installation and zero-reboot Hot-Swapping require `ouncebrew/kaihen` compiled with the 3 public FS helper patches from **`nicholasyoannou/switch2-modbridge`** (exposing `HEN_GET_FS_PROCESS` and the `ro:dmnt` FS query/read/write/patch/protect/map ops).
+Starting with **`v0.4.0-beta`**, KaiVesper automatically detects **`kaiHEN 20261128.1+` Built-in LayeredFS** (`sdmc:/kaihen/layeredfs/status.txt`) and performs **instant zero-copy atomic `rename()` Hot-Swapping** into `sdmc:/kaihen/contents/<HOST_ID>/`, while keeping full backward compatibility with legacy patched `kaiHEN 20261117.1` (`NS2LFS02`).
 
-### Option A — 1-Click on Windows (Recommended)
+### Option A — 1-Click on Windows via KaiVesper-Prep (Recommended)
 
 Open **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-Prep)** → **`kaiHEN (Patch & Launch)`** tab:
-1. Click **`Patch & Build kaiHEN`** — automatically downloads `ouncebrew/kaihen` (`20261117.1`) and the 3 `ro:dmnt` patches from `switch2-modbridge`, compiles them via Docker, and creates a ready-to-launch patched `kaiHEN` folder.
-2. Click **`Launch kaiHEN`** — automatically downloads `ns2jb` (`hen.cjs`) and launches your patched `kaiHEN` through WSL2 (needs WSL2 + Node.js; mirrored networking recommended) with a live SmileBASIC `V=START(...)` command banner!
+1. Click **`Patch & Build kaiHEN 20261128.1 (LFS + meta.bin)`** *(recommended, requires Docker)* — compiles official `ouncebrew/kaihen` (`20261128.1`) with KaiVesper's compatibility patch:
+   - **`exefs/meta.bin` dynamic `main.npdm` auto-merge** (`SystemResourceSize` & `MainThreadStackSize`),
+   - **`DirectRomfs` instant whole-image `romfs.bin` mounting** (`< 1 ms`, ~200 B FS RAM, unlimited files / multi-GB images for full-game replacements),
+   - **Loose-`exefs/` IPS patch support** for `.ips` / `.ips32` / `.pchtxt` mods.
+   *(Or click **`Download Stock kaiHEN`** if you don't have Docker — basic stock `20261128.1` works out of the box for smaller profiles without `meta.bin` bumps.)*
+2. Click **`Launch kaiHEN`** — automatically updates `ns2jb` (`hen.cjs`) for the `sdcard/` layout and launches `kaiHEN` through WSL2 with a live SmileBASIC `V=START(...)` command banner!
+3. Run 1-click **`Patch Existing SD Games`** in KaiVesper-Prep so `FinishStartupLogo` and `MountTemporaryStorage -> RamDisk` are pre-baked directly into `exefs/sdk` for every game on your MicroSD.
 
 ### Option B — Manual CLI Build (Linux / macOS / WSL)
 

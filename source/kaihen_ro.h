@@ -28,6 +28,7 @@ typedef struct {
 typedef struct {
     bool open;
     bool has_fs_helpers;
+    bool has_native_lfs;  /* true on stock kaiHEN 20261128+ with built-in LayeredFS */
     Service hen;
     Service dmnt;
     Handle fs_proc;

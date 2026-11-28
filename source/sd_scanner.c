@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "sd_scanner.h"
+#include "kaihen_lfs.h"
 #include "pchtxt.h"
 #include "tiny_jpeg.h"
 
@@ -288,7 +289,16 @@ static bool scan_profile_dir(VesperProfile* prof, const char* name, const char* 
     char p[VESPER_MAX_PATH];
     struct stat st;
 
-    snprintf(p, sizeof(p), "%s/exefs.nsp", mount_dir);
+    /* If currently staged into sdmc:/kaihen/contents/<TID>/ by KaiVesper (kaiHEN 20261128+ mode),
+     * scan its payload files from the staged location so the profile stays visible & marked ACTIVE! */
+    char payload_mount[VESPER_MAX_PATH];
+    if (vesper_kaihen_lfs_find_staged(mount_dir, payload_mount, sizeof(payload_mount))) {
+        prof->kaihen_lfs_active = true;
+    } else {
+        snprintf(payload_mount, sizeof(payload_mount), "%s", mount_dir);
+    }
+
+    snprintf(p, sizeof(p), "%s/exefs.nsp", payload_mount);
     if (stat(p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
         prof->has_exefs_nsp = true;
         prof->exefs_nsp_size = (uint64_t)st.st_size;
@@ -296,13 +306,13 @@ static bool scan_profile_dir(VesperProfile* prof, const char* name, const char* 
     }
 
     char exefs_mount[VESPER_MAX_PATH], exefs_rel[VESPER_MAX_PATH];
-    snprintf(exefs_mount, sizeof(exefs_mount), "%s/exefs", mount_dir);
+    snprintf(exefs_mount, sizeof(exefs_mount), "%s/exefs", payload_mount);
     snprintf(exefs_rel, sizeof(exefs_rel), "%s/exefs", rel_dir);
     if (stat(exefs_mount, &st) == 0 && S_ISDIR(st.st_mode)) {
         scan_exefs_dir(prof, exefs_mount, exefs_rel);
     }
 
-    snprintf(p, sizeof(p), "%s/romfs.bin", mount_dir);
+    snprintf(p, sizeof(p), "%s/romfs.bin", payload_mount);
     if (stat(p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
         prof->has_romfs_bin = true;
         prof->romfs_bin_size = (uint64_t)st.st_size;
@@ -310,7 +320,7 @@ static bool scan_profile_dir(VesperProfile* prof, const char* name, const char* 
     }
 
     char romfs_mount[VESPER_MAX_PATH], romfs_rel[VESPER_MAX_PATH];
-    snprintf(romfs_mount, sizeof(romfs_mount), "%s/romfs", mount_dir);
+    snprintf(romfs_mount, sizeof(romfs_mount), "%s/romfs", payload_mount);
     snprintf(romfs_rel, sizeof(romfs_rel), "%s/romfs", rel_dir);
     if (stat(romfs_mount, &st) == 0 && S_ISDIR(st.st_mode) && dir_has_any_entry(romfs_mount)) {
         prof->has_romfs_dir = true;

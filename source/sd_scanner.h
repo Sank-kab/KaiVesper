@@ -65,6 +65,7 @@ typedef struct {
     bool req_nfc;
     char sac_special[96];
 
+    bool kaihen_lfs_active;              /* true when currently staged in sdmc:/kaihen/contents/<TID>/ */
     bool ok;
 } VesperProfile;
 

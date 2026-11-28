@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "gui.h"
 #include "font_aa.h"
+#include "kaihen_lfs.h"
 #include "tiny_jpeg.h"
 
 #include <ctype.h>
@@ -265,6 +266,8 @@ void vesper_gui_exit(void) {
 }
 
 bool vesper_profile_is_live(const VesperResidentState* rs, const VesperProfile* p) {
+    if (!p) return false;
+    if (p->kaihen_lfs_active) return true;
     if (!rs || !rs->installed || rs->active_count == 0 || !rs->active_sd_path[0]) return false;
     if (p->has_romfs_bin && strcmp(rs->active_sd_path, p->romfs_bin_path) == 0) return true;
     if (p->has_exefs_nsp && strcmp(rs->active_sd_path, p->exefs_nsp_path) == 0) return true;
@@ -716,17 +719,22 @@ static void render_saves_view(uint32_t* fb, uint32_t sp,
     int vpw = text_width(&FONT_SM, ver_pill) + 28;
     draw_pill(fb, sp, &FONT_SM, LIST_X + ROW_W - vpw - 24, 340, ver_pill, COL_CYAN_BG, COL_CYAN, COL_CYAN);
 
-    const char* kh_str = (kh && kh->open && kh->has_fs_helpers) ? "Patched kaiHEN Active (Ready)"
-                       : (kh && kh->open) ? "Stock kaiHEN (Patched kaiHEN needed)"
+    const char* kh_str = (kh && kh->open && kh->has_fs_helpers) ? "Patched kaiHEN Active (NS2LFS02 Ready)"
+                       : (kh && kh->has_native_lfs) ? "kaiHEN 20261128+ (Native LayeredFS)"
+                       : (kh && kh->open) ? "Stock kaiHEN (Update to 20261128+ or Patch)"
                        : "kaiHEN Not Detected";
-    uint32_t kh_col = (kh && kh->open && kh->has_fs_helpers) ? COL_GREEN : COL_AMBER;
+    uint32_t kh_col = (kh && ((kh->open && kh->has_fs_helpers) || kh->has_native_lfs)) ? COL_GREEN : COL_AMBER;
     draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 386, "kaiHEN:", COL_MUTED);
     draw_text_aa(fb, sp, &FONT_SM, LIST_X + 160, 386, kh_str, kh_col);
 
+    bool kh_lfs_active = (kh && kh->has_native_lfs && vesper_kaihen_lfs_has_any_active(NULL, 0));
     const char* fs_str = (rs && rs->installed && rs->active_count > 0) ? "Hot-Swap Active (Zero Reboot)"
+                       : kh_lfs_active ? "Native kaiHEN LayeredFS Active (Zero Reboot)"
+                       : (kh && kh->has_native_lfs) ? "Native kaiHEN LayeredFS Ready (Stock Mode)"
                        : (rs && rs->installed) ? "Paused (Stock Unmodded Mode)"
                        : "Not Loaded Yet (Pick a game in Games tab)";
-    uint32_t fs_col = (rs && rs->installed && rs->active_count > 0) ? COL_CYAN : COL_TEXT;
+    uint32_t fs_col = ((rs && rs->installed && rs->active_count > 0) || kh_lfs_active) ? COL_CYAN
+                    : (kh && kh->has_native_lfs) ? COL_GREEN : COL_TEXT;
     draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 418, "FS Engine:", COL_MUTED);
     draw_text_aa(fb, sp, &FONT_SM, LIST_X + 160, 418, fs_str, fs_col);
 
@@ -844,10 +852,12 @@ void vesper_gui_render(KaiVesperTab active_tab,
 
     /* Sidebar Bottom Live Status Card */
     draw_card(fb, sp, 20, 520, 224, 122, 14, 1, COL_BORDER, COL_CARD_DEEP, false);
-    bool hot = rs && rs->installed && rs->active_count > 0;
-    bool ok  = kh && kh->open && kh->has_fs_helpers;
+    bool hot = (rs && rs->installed && rs->active_count > 0) ||
+               (kh && kh->has_native_lfs && vesper_kaihen_lfs_has_any_active(NULL, 0));
+    bool ok  = kh && ((kh->open && kh->has_fs_helpers) || kh->has_native_lfs);
     draw_circle(fb, sp, 38, 546, 6, hot ? COL_GREEN : (ok ? COL_CYAN : COL_AMBER));
-    draw_text_aa(fb, sp, &FONT_SM, 54, 535, hot ? "Hot-Swap Active" : (ok ? "FS Ready" : "Stock kaiHEN"),
+    draw_text_aa(fb, sp, &FONT_SM, 54, 535,
+                 hot ? "Hot-Swap Active" : (kh && kh->has_native_lfs ? "Native LFS Ready" : (ok ? "FS Ready" : "Old Stock kaiHEN")),
                  hot ? COL_GREEN : (ok ? COL_CYAN : COL_AMBER));
 
     if (sv && sv->user_count > 0) {

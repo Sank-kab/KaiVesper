@@ -3,6 +3,7 @@
 #include "fs_discover.h"
 #include "fs_installer.h"
 #include "gui.h"
+#include "kaihen_lfs.h"
 #include "kaihen_ro.h"
 #include "profile_manager.h"
 #include "romfs_builder.h"
@@ -109,11 +110,14 @@ int main(int argc, char** argv) {
     if (rs.installed) {
         snprintf(status, sizeof(status), "KaiVesper Ready! Pick any game & press [A] to hot-swap (no reboot).");
         kind = TOAST_OK;
+    } else if (kh.has_native_lfs) {
+        snprintf(status, sizeof(status), "kaiHEN 20261128+ Native LayeredFS Active! Pick any game & press [A] to hot-swap.");
+        kind = TOAST_OK;
     } else if (kh.open && kh.has_fs_helpers) {
         snprintf(status, sizeof(status), "Welcome to KaiVesper! %zu console title(s) detected in Hosts tab.", cc->count);
         kind = TOAST_INFO;
     } else {
-        snprintf(status, sizeof(status), "Stock kaiHEN detected — patched kaiHEN needed for on-console FS install.");
+        snprintf(status, sizeof(status), "Old stock kaiHEN detected — update to kaiHEN 20261128+ (or patched 20261117.1).");
         kind = TOAST_WARN;
     }
 
@@ -309,7 +313,8 @@ int main(int argc, char** argv) {
             snprintf(status, sizeof(status), "Running read-only FS & Save check...");
             vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
             VesperFsDiscovery disc;
-            bool fs_ok = vesper_fs_discover(&kh, &disc, false);
+            memset(&disc, 0, sizeof(disc));
+            bool fs_ok = kh.has_native_lfs ? vesper_kaihen_lfs_available() : vesper_fs_discover(&kh, &disc, false);
             size_t sv_files = 0;
             uint64_t sv_bytes = 0;
             char sv_err[128] = {0};
@@ -320,14 +325,20 @@ int main(int argc, char** argv) {
             if (fs_ok && sv_ok) {
                 char sz[24];
                 vesper_fmt_size(sv_bytes, sz, sizeof(sz));
-                snprintf(status, sizeof(status), "ALL OK! FS base=%llx | save:/ %zu file(s) (%s)",
-                         (unsigned long long)disc.fs_base, sv_files, sz);
+                if (kh.has_native_lfs) {
+                    snprintf(status, sizeof(status), "ALL OK! Native kaiHEN LayeredFS ON | save:/ %zu file(s) (%s)", sv_files, sz);
+                } else {
+                    snprintf(status, sizeof(status), "ALL OK! FS base=%llx | save:/ %zu file(s) (%s)",
+                             (unsigned long long)disc.fs_base, sv_files, sz);
+                }
                 kind = TOAST_OK;
             } else if (fs_ok) {
-                snprintf(status, sizeof(status), "FS OK | Save check: %.150s", sv_err);
+                snprintf(status, sizeof(status), "%s OK | Save check: %.140s",
+                         kh.has_native_lfs ? "Native LFS" : "FS", sv_err);
                 kind = TOAST_WARN;
             } else {
-                snprintf(status, sizeof(status), "FS Check failed: %.180s", disc.error);
+                snprintf(status, sizeof(status), "FS Check failed: %.180s",
+                         kh.has_native_lfs ? "kaiHEN LayeredFS is OFF (check /kaihen/layeredfs/status.txt)" : disc.error);
                 kind = TOAST_ERR;
             }
             dirty = true;
@@ -414,7 +425,7 @@ int main(int argc, char** argv) {
                 }
 
                 /* Quick Launch Host: pressing [A] on the already-ACTIVE game (when no patches changed) */
-                if (!patches_dirty && rs.installed && vesper_profile_is_live(&rs, p) && eff_tid != 0) {
+                if (!patches_dirty && (rs.installed || kh.has_native_lfs) && vesper_profile_is_live(&rs, p) && eff_tid != 0) {
                     const char* hn = vesper_console_lookup_name(cc, eff_tid_str);
                     snprintf(status, sizeof(status), "Requesting direct launch of %s...", hn ? hn : eff_tid_str);
                     vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
@@ -443,7 +454,7 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                /* Step 2: Install or hot-swap in FS */
+                /* Step 2: Install or hot-swap in FS (patched kaiHEN NS2LFS02 OR stock kaiHEN 20261128+ Native LFS) */
                 if (kh.open && kh.has_fs_helpers) {
                     bool was_swap = false;
                     snprintf(status, sizeof(status), "%s '%s' in FS...",
@@ -461,6 +472,41 @@ int main(int argc, char** argv) {
                         kind = TOAST_OK;
                     } else {
                         snprintf(status, sizeof(status), "FS failed: %.200s", err);
+                        kind = TOAST_ERR;
+                    }
+                } else if (kh.has_native_lfs) {
+                    bool was_swap = false;
+                    char saved_tid[17], saved_name[VESPER_MAX_NAME], disp_name[VESPER_MAX_NAME];
+                    snprintf(saved_tid, sizeof(saved_tid), "%s", h->title_id_str);
+                    snprintf(saved_name, sizeof(saved_name), "%s", p->name);
+                    snprintf(disp_name, sizeof(disp_name), "%s", p->display_name[0] ? p->display_name : p->name);
+
+                    snprintf(status, sizeof(status), "Hot-swapping '%s' via kaiHEN Native LayeredFS...", disp_name);
+                    vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
+                    if (vesper_kaihen_lfs_activate(eff_tid, p, &was_swap, err, sizeof(err))) {
+                        patches_dirty = false;
+                        vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str);
+                        for (size_t hi = 0; hi < cat->host_count; hi++) {
+                            if (strcmp(cat->hosts[hi].title_id_str, saved_tid) == 0) {
+                                host_idx = hi;
+                                for (size_t pi = 0; pi < cat->hosts[hi].profile_count; pi++) {
+                                    if (strcmp(cat->hosts[hi].profiles[pi].name, saved_name) == 0) {
+                                        prof_idx = pi;
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        const char* hn = vesper_console_lookup_name(cc, eff_tid_str);
+                        snprintf(status, sizeof(status),
+                                 "%s '%s' ready (kaiHEN LFS)! Press [A] again to Launch or [+] for Home (%s).",
+                                 was_swap ? "HOT-SWAPPED!" : "READY!",
+                                 disp_name,
+                                 hn ? hn : eff_tid_str);
+                        kind = TOAST_OK;
+                    } else {
+                        snprintf(status, sizeof(status), "kaiHEN LFS failed: %.190s", err);
                         kind = TOAST_ERR;
                     }
                 } else {
@@ -501,6 +547,20 @@ int main(int argc, char** argv) {
                     kind = TOAST_WARN;
                 } else {
                     snprintf(status, sizeof(status), "Disable failed: %.200s", err);
+                    kind = TOAST_ERR;
+                }
+            } else if (kh.has_native_lfs) {
+                if (vesper_kaihen_lfs_deactivate_gen(h->is_switch1, err, sizeof(err))) {
+                    vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str);
+                    if (host_idx >= cat->host_count) host_idx = 0;
+                    if (cat->host_count > 0 && prof_idx >= cat->hosts[host_idx].profile_count) prof_idx = 0;
+                    snprintf(status, sizeof(status),
+                             (sv.auto_swap_enabled && sv.user_count > 0)
+                                 ? "Stock mode active (kaiHEN LFS cleared + _stock save restored)!"
+                                 : "Stock mode active (kaiHEN LFS cleared, no reboot)!");
+                    kind = TOAST_WARN;
+                } else {
+                    snprintf(status, sizeof(status), "kaiHEN LFS disable failed: %.180s", err);
                     kind = TOAST_ERR;
                 }
             } else {
