@@ -10,7 +10,7 @@
 
 #define GUI_WIDTH  1280
 #define GUI_HEIGHT 720
-#define VESPER_VERSION_STR "0.4.0-beta"
+#define VESPER_VERSION_STR "0.4.1-beta"
 
 typedef struct {
     bool open;
