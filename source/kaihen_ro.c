@@ -40,10 +40,10 @@ Result vesper_kaihen_open(VesperKaihenCtx* ctx) {
         .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
         .out_handles = &ctx->fs_proc);
     if (R_FAILED(rc)) {
-        /* Stock kaiHEN (no custom ro:dmnt FS helpers) — check for 20261128+ built-in LayeredFS! */
+        /* kaiHEN 20261128+ (no legacy ro:dmnt FS helpers) — probe built-in LayeredFS + KaiVesper patches! */
         ctx->open = true;
         ctx->has_fs_helpers = false;
-        ctx->has_native_lfs = vesper_kaihen_lfs_available();
+        vesper_kaihen_lfs_probe(&ctx->has_native_lfs, &ctx->has_meta_merge, &ctx->has_direct_romfs);
         return ctx->has_native_lfs ? 0 : rc;
     }
 

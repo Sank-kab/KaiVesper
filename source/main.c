@@ -424,8 +424,8 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                /* Quick Launch Host: pressing [A] on the already-ACTIVE game (when no patches changed) */
-                if (!patches_dirty && (rs.installed || kh.has_native_lfs) && vesper_profile_is_live(&rs, p) && eff_tid != 0) {
+                /* Quick Launch Host: pressing [A] on the already-ACTIVE game FOR THIS EXACT HOST (when no patches changed) */
+                if (!patches_dirty && (rs.installed || kh.has_native_lfs) && vesper_profile_is_live(&rs, p, eff_tid) && eff_tid != 0) {
                     const char* hn = vesper_console_lookup_name(cc, eff_tid_str);
                     snprintf(status, sizeof(status), "Requesting direct launch of %s...", hn ? hn : eff_tid_str);
                     vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);

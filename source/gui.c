@@ -265,10 +265,18 @@ void vesper_gui_exit(void) {
     if (g_fb_ready) { framebufferClose(&g_fb); g_fb_ready = false; }
 }
 
-bool vesper_profile_is_live(const VesperResidentState* rs, const VesperProfile* p) {
+bool vesper_profile_is_live(const VesperResidentState* rs, const VesperProfile* p, uint64_t eff_tid) {
     if (!p) return false;
-    if (p->kaihen_lfs_active) return true;
+    if (p->kaihen_lfs_active) {
+        if (eff_tid == 0) return true;
+        char cur_fid[17];
+        vesper_kaihen_lfs_folder_id(eff_tid, cur_fid);
+        return (p->kaihen_lfs_host_tid[0] != '\0' && strcmp(p->kaihen_lfs_host_tid, cur_fid) == 0);
+    }
     if (!rs || !rs->installed || rs->active_count == 0 || !rs->active_sd_path[0]) return false;
+    if (eff_tid != 0 && rs->active_title_id != 0 && (rs->active_title_id & ~0xFFFULL) != (eff_tid & ~0xFFFULL)) {
+        return false;
+    }
     if (p->has_romfs_bin && strcmp(rs->active_sd_path, p->romfs_bin_path) == 0) return true;
     if (p->has_exefs_nsp && strcmp(rs->active_sd_path, p->exefs_nsp_path) == 0) return true;
     for (size_t i = 0; i < p->exefs_file_count; i++) {
@@ -402,11 +410,17 @@ static void render_games_view(uint32_t* fb, uint32_t sp,
         if (idx >= h->profile_count) break;
         const VesperProfile* p = &h->profiles[idx];
         bool sel = (idx == prof_idx);
-        bool active = vesper_profile_is_live(rs, p);
+        uint64_t eff_tid = h->title_id;
+        if (!p->has_exefs_nsp && cc) {
+            if (h->is_switch1 && cc->selected_sw1_tid != 0) eff_tid = cc->selected_sw1_tid;
+            else if (!h->is_switch1 && cc->selected_sw2_tid != 0) eff_tid = cc->selected_sw2_tid;
+        }
+        bool active = vesper_profile_is_live(rs, p, eff_tid);
+        bool on_other_host = !active && vesper_profile_is_live(rs, p, 0);
         const char* title = p->display_name[0] ? p->display_name : p->name;
 
         int y = LIST_Y + (int)slot * (ROW_H + ROW_GAP);
-        uint32_t border = sel ? COL_CYAN : (active ? COL_GREEN : COL_BORDER);
+        uint32_t border = sel ? COL_CYAN : (active ? COL_GREEN : (on_other_host ? COL_AMBER : COL_BORDER));
         uint32_t bg     = sel ? COL_CARD_HOVER : COL_CARD;
         draw_card(fb, sp, LIST_X, y, ROW_W, ROW_H, 14, sel ? 3 : 1, border, bg, true);
 
@@ -472,6 +486,14 @@ static void render_games_view(uint32_t* fb, uint32_t sp,
         } else if (active) {
             int pw = text_width(&FONT_SM, "ACTIVE") + 28;
             draw_pill(fb, sp, &FONT_SM, LIST_X + ROW_W - pw - 22, y + 26, "ACTIVE", COL_GREEN_BG, COL_GREEN, COL_GREEN);
+        } else if (on_other_host && sel) {
+            const char* lbl = "A  Move to Host";
+            int pw = text_width(&FONT_SM, lbl) + 28;
+            draw_pill(fb, sp, &FONT_SM, LIST_X + ROW_W - pw - 22, y + 26, lbl, COL_AMBER_BG, COL_AMBER, COL_AMBER);
+        } else if (on_other_host) {
+            const char* lbl = "OTHER HOST";
+            int pw = text_width(&FONT_SM, lbl) + 28;
+            draw_pill(fb, sp, &FONT_SM, LIST_X + ROW_W - pw - 22, y + 26, lbl, COL_AMBER_BG, COL_AMBER, COL_AMBER);
         } else if (sel) {
             const char* lbl = (rs && rs->installed) ? "A  Hot-Swap" : "A  Load Game";
             int pw = text_width(&FONT_SM, lbl) + 28;
@@ -719,22 +741,29 @@ static void render_saves_view(uint32_t* fb, uint32_t sp,
     int vpw = text_width(&FONT_SM, ver_pill) + 28;
     draw_pill(fb, sp, &FONT_SM, LIST_X + ROW_W - vpw - 24, 340, ver_pill, COL_CYAN_BG, COL_CYAN, COL_CYAN);
 
+    bool kh_patched_28 = (kh && kh->has_native_lfs && kh->has_meta_merge && kh->has_direct_romfs);
+    bool kh_partial_28 = (kh && kh->has_native_lfs && (kh->has_meta_merge || kh->has_direct_romfs));
     const char* kh_str = (kh && kh->open && kh->has_fs_helpers) ? "Patched kaiHEN Active (NS2LFS02 Ready)"
-                       : (kh && kh->has_native_lfs) ? "kaiHEN 20261128+ (Native LayeredFS)"
+                       : kh_patched_28 ? "kaiHEN 20261128+ Patched (MetaMerge + DirectRomfs)"
+                       : kh_partial_28 ? "kaiHEN 20261128+ Patched (MetaMerge)"
+                       : (kh && kh->has_native_lfs) ? "kaiHEN 20261128+ Stock (limited: large romfs / meta.bin)"
                        : (kh && kh->open) ? "Stock kaiHEN (Update to 20261128+ or Patch)"
                        : "kaiHEN Not Detected";
-    uint32_t kh_col = (kh && ((kh->open && kh->has_fs_helpers) || kh->has_native_lfs)) ? COL_GREEN : COL_AMBER;
+    uint32_t kh_col = (kh && ((kh->open && kh->has_fs_helpers) || kh_partial_28)) ? COL_GREEN : COL_AMBER;
     draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 386, "kaiHEN:", COL_MUTED);
     draw_text_aa(fb, sp, &FONT_SM, LIST_X + 160, 386, kh_str, kh_col);
 
     bool kh_lfs_active = (kh && kh->has_native_lfs && vesper_kaihen_lfs_has_any_active(NULL, 0));
     const char* fs_str = (rs && rs->installed && rs->active_count > 0) ? "Hot-Swap Active (Zero Reboot)"
-                       : kh_lfs_active ? "Native kaiHEN LayeredFS Active (Zero Reboot)"
-                       : (kh && kh->has_native_lfs) ? "Native kaiHEN LayeredFS Ready (Stock Mode)"
+                       : kh_lfs_active ? (kh_patched_28 ? "Patched Native LFS Active (DirectRomfs + MetaMerge)"
+                                                        : "Stock Native LFS Active (Patch kaiHEN recommended)")
+                       : kh_patched_28 ? "Patched Native LFS Ready (DirectRomfs + MetaMerge)"
+                       : (kh && kh->has_native_lfs) ? "Stock Native LFS Ready (Patch kaiHEN for full compat)"
                        : (rs && rs->installed) ? "Paused (Stock Unmodded Mode)"
                        : "Not Loaded Yet (Pick a game in Games tab)";
-    uint32_t fs_col = ((rs && rs->installed && rs->active_count > 0) || kh_lfs_active) ? COL_CYAN
-                    : (kh && kh->has_native_lfs) ? COL_GREEN : COL_TEXT;
+    uint32_t fs_col = ((rs && rs->installed && rs->active_count > 0) || (kh_lfs_active && kh_partial_28)) ? COL_CYAN
+                    : kh_partial_28 ? COL_GREEN
+                    : (kh && kh->has_native_lfs) ? COL_AMBER : COL_TEXT;
     draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 418, "FS Engine:", COL_MUTED);
     draw_text_aa(fb, sp, &FONT_SM, LIST_X + 160, 418, fs_str, fs_col);
 
@@ -854,11 +883,16 @@ void vesper_gui_render(KaiVesperTab active_tab,
     draw_card(fb, sp, 20, 520, 224, 122, 14, 1, COL_BORDER, COL_CARD_DEEP, false);
     bool hot = (rs && rs->installed && rs->active_count > 0) ||
                (kh && kh->has_native_lfs && vesper_kaihen_lfs_has_any_active(NULL, 0));
-    bool ok  = kh && ((kh->open && kh->has_fs_helpers) || kh->has_native_lfs);
-    draw_circle(fb, sp, 38, 546, 6, hot ? COL_GREEN : (ok ? COL_CYAN : COL_AMBER));
-    draw_text_aa(fb, sp, &FONT_SM, 54, 535,
-                 hot ? "Hot-Swap Active" : (kh && kh->has_native_lfs ? "Native LFS Ready" : (ok ? "FS Ready" : "Old Stock kaiHEN")),
-                 hot ? COL_GREEN : (ok ? COL_CYAN : COL_AMBER));
+    bool lfs_patched = kh && kh->has_native_lfs && (kh->has_meta_merge || kh->has_direct_romfs);
+    bool lfs_stock   = kh && kh->has_native_lfs && !lfs_patched;
+    bool ok  = kh && ((kh->open && kh->has_fs_helpers) || lfs_patched);
+    uint32_t st_col = hot ? (lfs_stock ? COL_AMBER : COL_GREEN) : (ok ? COL_CYAN : COL_AMBER);
+    const char* st_lbl = hot ? (lfs_stock ? "Stock LFS Active" : "Hot-Swap Active")
+                       : lfs_patched ? "Patched LFS Ready"
+                       : lfs_stock ? "Stock LFS (Limited)"
+                       : (ok ? "FS Ready" : "Old Stock kaiHEN");
+    draw_circle(fb, sp, 38, 546, 6, st_col);
+    draw_text_aa(fb, sp, &FONT_SM, 54, 535, st_lbl, st_col);
 
     if (sv && sv->user_count > 0) {
         char uline[48];

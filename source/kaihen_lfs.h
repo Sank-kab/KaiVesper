@@ -5,16 +5,21 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Returns true if stock kaiHEN 20261128+ built-in LayeredFS is active
+/* Returns true if kaiHEN 20261128+ built-in LayeredFS is active
  * (sdmc:/kaihen/layeredfs/status.txt reports "LayeredFS: on" and disabled flag is absent). */
 bool vesper_kaihen_lfs_available(void);
+
+/* Probes sdmc:/kaihen/layeredfs/status.txt for Built-in LayeredFS and KaiVesper patches
+ * (MetaMerge: on, DirectRomfs: on). Any output pointer may be NULL. */
+void vesper_kaihen_lfs_probe(bool* out_lfs, bool* out_meta_merge, bool* out_direct_romfs);
 
 /* Formats a 16-hex lowercase folder ID with low 12 bits masked to 000 (per kaiHEN LayeredFS spec). */
 void vesper_kaihen_lfs_folder_id(uint64_t tid, char out_id[17]);
 
 /* Checks if `src_mount_dir` (e.g. sdmc:/ns2jb-modloader/sw2/mygame) is currently staged
- * inside sdmc:/kaihen/contents/<TID>/ by KaiVesper. If so, writes the staged path to `out_staged_dir`. */
-bool vesper_kaihen_lfs_find_staged(const char* src_mount_dir, char* out_staged_dir, size_t out_len);
+ * inside sdmc:/kaihen/contents/<TID>/ by KaiVesper. If so, writes the staged path to `out_staged_dir`
+ * and (optionally) the 16-hex lowercase Host folder ID to `out_host_tid` (17 bytes). */
+bool vesper_kaihen_lfs_find_staged(const char* src_mount_dir, char* out_staged_dir, size_t out_len, char out_host_tid[17]);
 
 /* Checks if ANY game is currently staged by KaiVesper inside sdmc:/kaihen/contents/. */
 bool vesper_kaihen_lfs_has_any_active(char* out_name, size_t out_name_len);

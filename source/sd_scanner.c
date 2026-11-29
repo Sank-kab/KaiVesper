@@ -292,9 +292,11 @@ static bool scan_profile_dir(VesperProfile* prof, const char* name, const char* 
     /* If currently staged into sdmc:/kaihen/contents/<TID>/ by KaiVesper (kaiHEN 20261128+ mode),
      * scan its payload files from the staged location so the profile stays visible & marked ACTIVE! */
     char payload_mount[VESPER_MAX_PATH];
-    if (vesper_kaihen_lfs_find_staged(mount_dir, payload_mount, sizeof(payload_mount))) {
+    if (vesper_kaihen_lfs_find_staged(mount_dir, payload_mount, sizeof(payload_mount), prof->kaihen_lfs_host_tid)) {
         prof->kaihen_lfs_active = true;
     } else {
+        prof->kaihen_lfs_active = false;
+        prof->kaihen_lfs_host_tid[0] = '\0';
         snprintf(payload_mount, sizeof(payload_mount), "%s", mount_dir);
     }
 

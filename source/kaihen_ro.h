@@ -28,7 +28,9 @@ typedef struct {
 typedef struct {
     bool open;
     bool has_fs_helpers;
-    bool has_native_lfs;  /* true on stock kaiHEN 20261128+ with built-in LayeredFS */
+    bool has_native_lfs;    /* true on kaiHEN 20261128+ with built-in LayeredFS */
+    bool has_meta_merge;    /* true when KaiVesper MetaMerge patch is active in status.txt */
+    bool has_direct_romfs;  /* true when KaiVesper DirectRomfs patch is active in status.txt */
     Service hen;
     Service dmnt;
     Handle fs_proc;

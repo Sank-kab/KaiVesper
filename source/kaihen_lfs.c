@@ -91,15 +91,29 @@ static bool str_contains_ci(const char* hay, const char* needle) {
     return false;
 }
 
-bool vesper_kaihen_lfs_available(void) {
-    if (path_exists(KAIHEN_LFS_DISABLED)) return false;
+void vesper_kaihen_lfs_probe(bool* out_lfs, bool* out_meta_merge, bool* out_direct_romfs) {
+    if (out_lfs) *out_lfs = false;
+    if (out_meta_merge) *out_meta_merge = false;
+    if (out_direct_romfs) *out_direct_romfs = false;
+    if (path_exists(KAIHEN_LFS_DISABLED)) return;
     FILE* f = fopen(KAIHEN_LFS_STATUS, "r");
-    if (!f) return false;
+    if (!f) return;
     char buf[1024];
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
     fclose(f);
     buf[n] = '\0';
-    return str_contains_ci(buf, "LayeredFS: on");
+    bool lfs = str_contains_ci(buf, "LayeredFS: on");
+    if (out_lfs) *out_lfs = lfs;
+    if (lfs) {
+        if (out_meta_merge) *out_meta_merge = str_contains_ci(buf, "MetaMerge: on");
+        if (out_direct_romfs) *out_direct_romfs = str_contains_ci(buf, "DirectRomfs: on");
+    }
+}
+
+bool vesper_kaihen_lfs_available(void) {
+    bool lfs = false;
+    vesper_kaihen_lfs_probe(&lfs, NULL, NULL);
+    return lfs;
 }
 
 void vesper_kaihen_lfs_folder_id(uint64_t tid, char out_id[17]) {
@@ -140,7 +154,8 @@ static bool has_any_staged_payload(const char* content_dir) {
     return false;
 }
 
-bool vesper_kaihen_lfs_find_staged(const char* src_mount_dir, char* out_staged_dir, size_t out_len) {
+bool vesper_kaihen_lfs_find_staged(const char* src_mount_dir, char* out_staged_dir, size_t out_len, char out_host_tid[17]) {
+    if (out_host_tid) out_host_tid[0] = '\0';
     if (!src_mount_dir || !src_mount_dir[0]) return false;
     DIR* d = opendir(VESPER_CFG_DIR);
     if (!d) return false;
@@ -157,6 +172,7 @@ bool vesper_kaihen_lfs_find_staged(const char* src_mount_dir, char* out_staged_d
             char tid[17];
             memcpy(tid, ent->d_name + 11, 16);
             tid[16] = '\0';
+            for (int k = 0; k < 16; k++) tid[k] = (char)tolower((unsigned char)tid[k]);
             char content_dir[320];
             snprintf(content_dir, sizeof(content_dir), "%s/%s", KAIHEN_CONTENTS, tid);
             if (!has_any_staged_payload(content_dir)) {
@@ -166,6 +182,9 @@ bool vesper_kaihen_lfs_find_staged(const char* src_mount_dir, char* out_staged_d
             }
             if (out_staged_dir && out_len) {
                 snprintf(out_staged_dir, out_len, "%s", content_dir);
+            }
+            if (out_host_tid) {
+                memcpy(out_host_tid, tid, 17);
             }
             found = true;
             break;

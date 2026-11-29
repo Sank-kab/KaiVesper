@@ -40,7 +40,7 @@ typedef enum {
 
 bool vesper_gui_init(void);
 void vesper_gui_exit(void);
-bool vesper_profile_is_live(const VesperResidentState* rs, const VesperProfile* p);
+bool vesper_profile_is_live(const VesperResidentState* rs, const VesperProfile* p, uint64_t eff_tid);
 
 void vesper_gui_render(KaiVesperTab active_tab,
                        const VesperKaihenCtx* kh,

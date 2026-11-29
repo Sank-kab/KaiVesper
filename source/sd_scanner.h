@@ -66,6 +66,7 @@ typedef struct {
     char sac_special[96];
 
     bool kaihen_lfs_active;              /* true when currently staged in sdmc:/kaihen/contents/<TID>/ */
+    char kaihen_lfs_host_tid[17];        /* 16-hex lowercase Host folder ID where currently staged */
     bool ok;
 } VesperProfile;
 
