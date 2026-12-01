@@ -165,6 +165,7 @@ static void parse_vesper_info(VesperProfile* prof, const char* info_path) {
 static int cmp_hosts(const void* a, const void* b) {
     const VesperHost* ha = (const VesperHost*)a;
     const VesperHost* hb = (const VesperHost*)b;
+    if (ha->is_switch1 != hb->is_switch1) return ha->is_switch1 ? 1 : -1;
     return strcmp(ha->title_id_str, hb->title_id_str);
 }
 
@@ -317,8 +318,30 @@ static bool scan_profile_dir(VesperProfile* prof, const char* name, const char* 
     snprintf(p, sizeof(p), "%s/romfs.bin", payload_mount);
     if (stat(p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
         prof->has_romfs_bin = true;
+        prof->romfs_is_split = false;
         prof->romfs_bin_size = (uint64_t)st.st_size;
         snprintf(prof->romfs_bin_path, sizeof(prof->romfs_bin_path), "%s/romfs.bin", rel_dir);
+    } else if (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) {
+        /* kaiHEN 20261201+ FAT32 split romfs.bin/ folder containing parts 00, 01, ... up to 63 */
+        uint64_t total_sz = 0;
+        int parts = 0;
+        for (int idx = 0; idx < 64; idx++) {
+            char part_p[VESPER_MAX_PATH + 8];
+            snprintf(part_p, sizeof(part_p), "%s/%02d", p, idx);
+            struct stat pst;
+            if (stat(part_p, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 0) {
+                total_sz += (uint64_t)pst.st_size;
+                parts++;
+            } else {
+                break;
+            }
+        }
+        if (parts > 0 && total_sz > 0) {
+            prof->has_romfs_bin = true;
+            prof->romfs_is_split = true;
+            prof->romfs_bin_size = total_sz;
+            snprintf(prof->romfs_bin_path, sizeof(prof->romfs_bin_path), "%s/romfs.bin", rel_dir);
+        }
     }
 
     char romfs_mount[VESPER_MAX_PATH], romfs_rel[VESPER_MAX_PATH];

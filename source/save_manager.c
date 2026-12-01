@@ -415,3 +415,80 @@ bool vesper_save_swap_profile(VesperSaveCtx* ctx, uint64_t host_tid, const char*
     if (logf) fclose(logf);
     return true;
 }
+
+bool vesper_save_has_initial_backup(const VesperSaveCtx* ctx, const char* host_tid_str) {
+    if (!ctx || !host_tid_str || !host_tid_str[0] || ctx->user_count == 0) return false;
+    char root[320], init_bak[448];
+    build_user_save_root(ctx, host_tid_str, root, sizeof(root));
+    snprintf(init_bak, sizeof(init_bak), "%s/_stock_initial_backup", root);
+    return dir_exists(init_bak);
+}
+
+bool vesper_save_restore_initial_backup(VesperSaveCtx* ctx, uint64_t host_tid, const char* host_tid_str,
+                                        char* err_buf, size_t err_len) {
+    FILE* logf = fopen("sdmc:/vesper-save.log", "w");
+    slog(logf, "=== Vesper Factory Backup (_stock_initial_backup) Restore ===");
+
+    if (!ctx || ctx->user_count == 0) {
+        snprintf(err_buf, err_len, "No Switch 2 account selected.");
+        if (logf) fclose(logf);
+        return false;
+    }
+    char user_root[320], init_bak[448], stock_dir[448];
+    build_user_save_root(ctx, host_tid_str, user_root, sizeof(user_root));
+    snprintf(init_bak, sizeof(init_bak), "%s/_stock_initial_backup", user_root);
+    snprintf(stock_dir, sizeof(stock_dir), "%s/_stock", user_root);
+    if (!dir_exists(init_bak)) {
+        snprintf(err_buf, err_len, "No _stock_initial_backup exists yet for this Host & Account.");
+        if (logf) fclose(logf);
+        return false;
+    }
+
+    const VesperUser* u = &ctx->users[ctx->selected_user];
+    Result rc = fsdevMountSaveData(SAVE_DEV_NAME, host_tid, u->uid);
+    if (R_FAILED(rc)) {
+        snprintf(err_buf, err_len, "Cannot mount save:/ (0x%x) for '%s'.", rc, u->nickname);
+        if (logf) fclose(logf);
+        return false;
+    }
+
+    if (clear_dir_contents(SAVE_MOUNT, false) != 0) {
+        fsdevUnmountDevice(SAVE_DEV_NAME);
+        snprintf(err_buf, err_len, "Failed clearing save:/ before restore.");
+        if (logf) fclose(logf);
+        return false;
+    }
+
+    size_t restored = 0;
+    if (copy_tree(init_bak, SAVE_MOUNT, &restored, logf) != 0) {
+        fsdevUnmountDevice(SAVE_DEV_NAME);
+        snprintf(err_buf, err_len, "Failed copying _stock_initial_backup -> save:/.");
+        if (logf) fclose(logf);
+        return false;
+    }
+
+    rc = fsdevCommitDevice(SAVE_DEV_NAME);
+    fsdevUnmountDevice(SAVE_DEV_NAME);
+    if (R_FAILED(rc)) {
+        snprintf(err_buf, err_len, "fsdevCommitDevice(save) failed: 0x%x", rc);
+        if (logf) fclose(logf);
+        return false;
+    }
+
+    /* Also sync _stock and .active_save to match */
+    clear_dir_contents(stock_dir, true);
+    size_t synced = 0;
+    copy_tree(init_bak, stock_dir, &synced, logf);
+
+    char marker[384];
+    snprintf(marker, sizeof(marker), "%s/.active_save", user_root);
+    FILE* mf = fopen(marker, "w");
+    if (mf) {
+        fprintf(mf, "_stock\n");
+        fclose(mf);
+    }
+    snprintf(ctx->active_owner, sizeof(ctx->active_owner), "_stock");
+    slog(logf, "[OK] Restored %zu file(s) from _stock_initial_backup -> save:/", restored);
+    if (logf) fclose(logf);
+    return true;
+}

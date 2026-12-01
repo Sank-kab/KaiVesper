@@ -1,6 +1,6 @@
 # KaiVesper
 
-**Native Switch 2 hbmenu application (`kaivesper.nro`) for `kaiHEN 20261128.1+` Built-in LayeredFS & legacy patched `kaiHEN`** — by **sank-kab** *(v0.4.1-beta)*
+**Native Switch 2 hbmenu application (`kaivesper.nro`) for `kaiHEN 20261201.1+` Built-in LayeredFS & legacy patched `kaiHEN`** — by **sank-kab** *(v0.5.0-beta)*
 
 > [!CAUTION]
 > ### Anti-Piracy & Legal Disclaimer
@@ -20,10 +20,10 @@
 
 
 > [!IMPORTANT]
-> ### Upgrading to `v0.4.0-beta` (`kaiHEN 20261128.1+`) — Re-Patch Your Existing SD Games!
+> ### Upgrading to `v0.5.0-beta` (`kaiHEN 20261201.1+`) — Re-Patch Your Existing SD Games!
 > If you are upgrading from `v0.3.x` (`kaiHEN 20261117.1`), please follow these two steps before launching games:
-> 1. **Re-patch existing SD games** in **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-Prep)** using 1-click **`Patch Existing SD Games`** (MicroSD reader or Switch 2 USB / OunceMTP). This pre-bakes `FinishStartupLogo` and `MountTemporaryStorage -> RamDisk` directly into `exefs/sdk` for full compatibility with `kaiHEN 20261128.1+` (without re-copying `romfs.bin`).
-> 2. **Use KaiVesper-patched `kaiHEN 20261128.1`** (built with 1 click in KaiVesper-Prep → **`Patch & Build kaiHEN 20261128.1 (LFS + meta.bin)`**), which adds **`exefs/meta.bin` auto-merge**, **`DirectRomfs`** instant whole-image `romfs.bin` mounting (bypassing stock `kaiHEN`'s ~10,000-file / 6 MiB / 10s limit on large games), and **loose-`exefs/` IPS support**. Reboot your Switch 2 once if an older `kaiHEN` ran since last boot.
+> 1. **Re-patch existing SD games** in **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-Prep)** using 1-click **`Patch Existing SD Games`** (MicroSD reader or Switch 2 USB / OunceMTP). This pre-bakes `FinishStartupLogo` and `MountTemporaryStorage -> RamDisk` directly into `exefs/sdk` for full compatibility with `kaiHEN 20261128.1+` / `20261201.1+` (without re-copying `romfs.bin`).
+> 2. **Update `kaiHEN` to `20261201.1`:** KaiVesper `v0.5.0-beta` automatically creates `romfs.replace` for full-game profiles (so even **stock `kaiHEN 20261201.1`** mounts multi-GB games in `< 1 ms`!). For maximum compatibility (**`exefs/meta.bin` auto-merge**, **loose-`exefs/` IPS mods**, and the **PR #47 Switch 1 / S2E R-launch fix**), build our patched `kaiHEN 20261201.1` in KaiVesper-Prep (works with both **SmileBASIC** and **Civ VII Semi-Untethered**). Reboot your Switch 2 once if an older `kaiHEN` ran since last boot.
 
 ---
 
@@ -43,22 +43,23 @@ Pairs seamlessly with **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-P
     - **Host Compatibility Traffic Light (Green / Amber / Red):** compares each game's `vesper.info` (`SAC` services, save/cache quota, `meta.bin`, IPS patches) against your active Host's real `NACP` capabilities.
     - One-press cold install into `FS` on first load, followed by **instant zero-reboot Hot-Swapping** between games within the same `kaiHEN` session — and press **`[A]`** a second time on an `ACTIVE` game to **Quick Launch** your Host directly!
     - **Built-in Mod & IPS Patch Manager (`>`):** toggle individual `.ips` / `.ips32` mods **ON / OFF** right on Switch 2 (`.ips32` ↔ `.ips32.disabled`), plus an **automatic on-console `.pchtxt → .ips32` compiler** (just drop IPSwitch `.pchtxt` mods inside `exefs_patches/`!).
-    - Supports packed `exefs.nsp` + `romfs.bin`, loose unencrypted `exefs/` (preserving the Host's signed `main.npdm` while dynamically merging unsigned `META` `SystemResourceSize` and `MainThreadStackSize` from `exefs/meta.bin` in RAM and stubbing unused Host `subsdk*` modules), loose `romfs/` (auto-packed once into `romfs.bin` directly on-console with live progress!), and `exefs_patches/` (`.ips`, `.ips32`, `.pchtxt`).
+    - Supports packed `exefs.nsp` + `romfs.bin`, loose unencrypted `exefs/` (preserving the Host's signed `main.npdm` while dynamically merging unsigned `META` `SystemResourceSize` and `MainThreadStackSize` from `exefs/meta.bin` in RAM and stubbing unused Host `subsdk*` modules), automatic **`romfs.replace`** for instant `< 1 ms` full-game mounting on `kaiHEN 20261201.1+` (both patched and stock), loose `romfs/` (auto-packed once into `romfs.bin` directly on-console with live progress!), **FAT32 split `romfs.bin/` (`00`, `01`, …)** *(experimental — not yet tested on physical FAT32 microSD hardware)*, and `exefs_patches/` (`.ips`, `.ips32`, `.pchtxt`).
   - **Hosts:**
     - Automatically enumerates installed Switch 1 (`01...`) and Switch 2 (`04...`) applications on your console with their **real console icons** (including FW 20/21+ compressed NACP titles and large Switch 2 control data).
     - **Host Quality Traffic Light (Green / Amber / Red):** grades every installed title (`Best Host` / `Manual Logo (Prep OK)` / `Limited`) and displays its real `NACP` capabilities (`Auto Logo`, `Save MB`, `Cache`, `LDN`, `BCAT`).
-    - Pressing **`[A]`** selects your active `SW1` or `SW2` Host, persists it to `sdmc:/vesper/hosts.cfg`, and automatically creates the required folders on your microSD.
+    - Pressing **`[A]`** selects your active `SW1` or `SW2` Host, persists it to `sdmc:/vesper/hosts.cfg`, and automatically creates the required folders on your microSD. Switching Hosts on an already-staged game shows an amber **`OTHER HOST` / `A  Move to Host`** badge so moving a game to another Host never accidentally launches the unmodded Host.
   - **Saves & System:**
-    - **Same-Account Save Isolation:** automatically backs up and swaps `save:/` per profile on the same Switch 2 account, with atomic rename verification and a permanent, never-overwritten `_stock_initial_backup` on `sdmc:/vesper/saves/`.
-    - **System Health & Diagnostics:** displays KaiVesper version, `kaiHEN` & `FS Engine` status, **MicroSD free / total space**, library health counts (`SW2 | SW1 | meta.bin | IPS | icons`), account switching (`[ZL]` / `[ZR]`), and a safe **read-only FS & Save check (`[B]`)**.
+    - **Same-Account Save Isolation & Direct Restore UI:** automatically backs up and swaps `save:/` per profile on the same Switch 2 account, with explicit **Host + Account + Slot** header, 1-click **`Restore _stock Save`** (works even when Auto Save-Swap is OFF), and **`Restore Factory Backup`** (`_stock_initial_backup` on `sdmc:/vesper/saves/`). Press **`[ZR]`** right inside Saves & System to switch between your SW2 and SW1 Hosts!
+    - **Built-in `kaihen.ini` Manager (`sdmc:/kaihen/config/kaihen.ini`):** toggle **`[layeredfs] enabled`**, cycle **`[hbloader] override_key`** (`R` / `ZR` / `L` / `ZL` / `PLUS` / `MINUS`), and toggle **`[modules] attach`** (cheat plugins) directly from Switch 2 while preserving any custom `[game.*]` / `[log]` sections.
+    - **System Health & Diagnostics:** displays KaiVesper version, `kaiHEN` (`Patched MetaMerge + DirectRomfs` vs `Stock`) & `FS Engine` status, **MicroSD free / total space**, library health counts (`SW2 | SW1 | meta.bin | IPS | icons`), Host/account switching (`[ZR]` / `[ZL]`), and a safe **read-only FS & Save check (`[B]`)**.
   - **Guide:** Built-in quick-start guide directly inside the app.
 
 ---
 
 ## Requirements
 
-1. **Nintendo Switch 2** running **FW 23.0.1** with **patched `kaiHEN`** (with `ro:dmnt` FS helper operations enabled — see [Building Patched `kaiHEN`](#building-patched-kaihen-ro-dmnt-fs-helpers) below) and **hbmenu**. *(KaiVesper verifies FS ABI prologues read-only before patching and aborts safely on unsupported firmware.)*
-2. **exFAT-formatted microSD card** (strongly recommended if any `romfs.bin` exceeds 4 GB — FAT32 has a 4 GB single-file limit).
+1. **Nintendo Switch 2** running **FW 23.0.1** with **`kaiHEN 20261201.1+`** (our patched `20261201.1` build is recommended — works with both **SmileBASIC** and **Civ VII Semi-Untethered**; stock `20261201.1` and legacy patched `20261117.1` are also supported) and **hbmenu**.
+2. **exFAT-formatted microSD card** *(recommended; FAT32 split `romfs.bin/` `00..63` support for `kaiHEN 20261201+` is included as an **experimental** feature and has not yet been tested on physical FAT32 microSD hardware)*.
 3. At least one legally installed **Switch 2 (`04...`)** and/or **Switch 1 (`01...`)** title on your console to act as a Host container *(prefer titles marked **`Auto Logo (Best)`** in the Hosts tab)*.
 
 ---
@@ -96,10 +97,10 @@ Pairs seamlessly with **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-P
 | :--- | :--- |
 | **`L` / `R`** (or Touch sidebar) | Switch tabs (**Games**, **Hosts**, **Saves & System**, **Guide**) |
 | **D-Pad / Left Stick / Touch** | Navigate game or host rows |
-| **`A`** | Load / Hot-Swap game — press again when `ACTIVE` to **Quick Launch** Host *(Games)* · Set active SW1/SW2 Host *(Hosts)* · Toggle Auto Save-Swap *(Saves)* |
+| **`A`** | Load / Move to Host / Hot-Swap — press again when `ACTIVE` to **Quick Launch** *(Games)* · Set active SW1/SW2 Host *(Hosts)* · Toggle / Execute highlighted tile (`Auto Save-Swap`, `Restore _stock`, `Factory Backup`, `kaihen.ini`) *(Saves & System)* |
 | **Right (`>`)** | Open **Mod & IPS Patch Manager** for the highlighted game (`A` toggles ON/OFF, `B` closes) *(Games)* |
-| **`X`** | Return to Stock Mode without reboot *(Games)* · Filter `All / SW1 / SW2` *(Hosts)* |
-| **`ZR`** | Switch between SW1 / SW2 Host containers *(Games)* · Switch user account *(Saves)* |
+| **`X`** | Return to Stock Mode without reboot *(Games)* · Filter `All / SW1 / SW2` *(Hosts)* · Restore `_stock` save *(Saves & System)* |
+| **`ZR`** | Switch between SW2 / SW1 Host containers *(Games & Saves)* |
 | **`ZL`** | Switch user account |
 | **`B`** | Safe read-only FS & Save diagnostic check |
 | **`Y`** | Refresh microSD catalog & console title list |
@@ -127,20 +128,23 @@ Pairs seamlessly with **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-P
 
 ---
 
-## `kaiHEN 20261128.1+` Built-in LayeredFS Setup (Recommended)
+## `kaiHEN 20261201.1+` Built-in LayeredFS Setup (Recommended)
 
-Starting with **`v0.4.0-beta`**, KaiVesper automatically detects **`kaiHEN 20261128.1+` Built-in LayeredFS** (`sdmc:/kaihen/layeredfs/status.txt`) and performs **instant zero-copy atomic `rename()` Hot-Swapping** into `sdmc:/kaihen/contents/<HOST_ID>/`, while keeping full backward compatibility with legacy patched `kaiHEN 20261117.1` (`NS2LFS02`).
+Starting with **`v0.5.0-beta`**, KaiVesper natively supports **`kaiHEN 20261201.1+`** (automatic `romfs.replace`, `kaihen.ini` editor, and experimental FAT32 split `romfs.bin/`), performs **instant zero-copy atomic `rename()` Hot-Swapping** into `sdmc:/kaihen/contents/<HOST_ID>/`, and works seamlessly with both **SmileBASIC** and **Civ VII Semi-Untethered** (`CivSwitchFS-kaiHEN` & `Civ-Autoloader`), while keeping backward compatibility with `kaiHEN 20261128.1` and legacy patched `kaiHEN 20261117.1` (`NS2LFS02`).
 
 ### Option A — 1-Click on Windows via KaiVesper-Prep (Recommended)
 
 Open **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-Prep)** → **`kaiHEN (Patch & Launch)`** tab:
-1. Click **`Patch & Build kaiHEN 20261128.1 (LFS + meta.bin)`** *(recommended, requires Docker)* — compiles official `ouncebrew/kaihen` (`20261128.1`) with KaiVesper's compatibility patch:
+1. Click **`Patch & Build kaiHEN 20261201.1 (LFS + meta.bin + Civ)`** *(recommended, requires Docker)* — compiles official `ouncebrew/kaihen` (`20261201.1`) with KaiVesper's compatibility patch:
    - **`exefs/meta.bin` dynamic `main.npdm` auto-merge** (`SystemResourceSize` & `MainThreadStackSize`),
-   - **`DirectRomfs` instant whole-image `romfs.bin` mounting** (`< 1 ms`, ~200 B FS RAM, unlimited files / multi-GB images for full-game replacements),
-   - **Loose-`exefs/` IPS patch support** for `.ips` / `.ips32` / `.pchtxt` mods.
-   *(Or click **`Download Stock kaiHEN`** if you don't have Docker — basic stock `20261128.1` works out of the box for smaller profiles without `meta.bin` bumps.)*
-2. Click **`Launch kaiHEN`** — automatically updates `ns2jb` (`hen.cjs`) for the `sdcard/` layout and launches `kaiHEN` through WSL2 with a live SmileBASIC `V=START(...)` command banner!
-3. Run 1-click **`Patch Existing SD Games`** in KaiVesper-Prep so `FinishStartupLogo` and `MountTemporaryStorage -> RamDisk` are pre-baked directly into `exefs/sdk` for every game on your MicroSD.
+   - **PR #47 Switch 1 / Switch 2 Edition R-launch fix** (recommended for Civ VII Semi-Untethered),
+   - **Loose-`exefs/` IPS patch support** for `.ips` / `.ips32` / `.pchtxt` mods,
+   - Plus `20261201.1`'s native **`romfs.replace`**, **`kaihen.ini`**, and **FAT32 split `romfs.bin/`**!
+   *(Or click **`Download Stock kaiHEN 20261201.1 (No Docker)`** if you don't have Docker — stock `20261201.1` already supports `romfs.replace` for large games, just without `meta.bin` auto-merge / loose IPS / PR #47.)*
+2. Pick your exploit mode right below:
+   - **`SmileBASIC (PC / WSL2)`**: click **`Launch kaiHEN (SmileBASIC)`** (auto-updates `ns2jb` and displays the live `V=START(...)` command banner).
+   - **`Civilization VII (Semi-Untethered / SD)`**: select your MicroSD drive and click **`Install kaiHEN to SD (Civ VII / Semi-Untethered)`** — installs `/kaihen/bootstrap.bin`, `/kaihen/bin/bootstrap.bin`, `/kaihen/bin/*`, `/kaihen/lib/*`, `system.json`, `/hbmenu.nro`, and `/kaihen/civswitchfs-skipcheck` (compatible with both `CivSwitchFS-kaiHEN` v1.1/v4/v5/v6 and `Civ-Autoloader`!).
+3. If upgrading from `v0.3.x`, run 1-click **`Patch Existing SD Games`** in KaiVesper-Prep so `FinishStartupLogo` and `MountTemporaryStorage -> RamDisk` are pre-baked directly into `exefs/sdk`.
 
 ### Option B — Manual CLI Build (Linux / macOS / WSL)
 

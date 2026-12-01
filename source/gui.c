@@ -453,7 +453,7 @@ static void render_games_view(uint32_t* fb, uint32_t sp,
         char rom_part[48] = "", exe_part[48] = "", pat_part[24] = "";
         if (p->has_romfs_bin) {
             vesper_fmt_size(p->romfs_bin_size, rm_sz, sizeof(rm_sz));
-            snprintf(rom_part, sizeof(rom_part), "%s", rm_sz);
+            snprintf(rom_part, sizeof(rom_part), p->romfs_is_split ? "%s (FAT32)" : "%s", rm_sz);
         } else if (p->has_romfs_dir) {
             snprintf(rom_part, sizeof(rom_part),
                      (p->has_exefs_nsp || p->has_exefs_dir) ? "romfs/ (pack)" : "romfs/ mod");
@@ -699,73 +699,115 @@ static void render_saves_view(uint32_t* fb, uint32_t sp,
                               const VesperResidentState* rs,
                               const VesperSaveCtx* sv,
                               const VesperCatalog* cat,
+                              const VesperConsoleCatalog* cc,
+                              size_t host_idx,
                               const VesperSdSpace* sd_space) {
     draw_text_aa(fb, sp, &FONT_LG, LIST_X, 28, "Saves & System", COL_TEXT);
 
-    /* Card 1: Same-Account Save Isolation */
-    draw_card(fb, sp, LIST_X, 94, ROW_W, 214, 16, 1,
+    const VesperHost* h = (cat && cat->host_count > 0 && host_idx < cat->host_count) ? &cat->hosts[host_idx] : NULL;
+    const char* host_tid = h ? h->title_id_str : "";
+    const char* host_name = (h && cc) ? vesper_console_lookup_name(cc, host_tid) : NULL;
+    bool has_init_bak = (sv && h) ? vesper_save_has_initial_backup(sv, host_tid) : false;
+
+    /* Card 1: Interactive Save Isolation & kaihen.ini Controls (y=86..364) */
+    draw_card(fb, sp, LIST_X, 86, ROW_W, 278, 16, 1,
               (sv && sv->auto_swap_enabled) ? COL_PURPLE : COL_BORDER, COL_CARD, true);
-    draw_text_aa(fb, sp, &FONT_MD, LIST_X + 28, 112, "Same-Account Save Isolation", COL_TEXT);
-    draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 144,
-                 "Automatically backs up & swaps save data when switching games. Use KaiVesper-Prep to back up to PC.", COL_MUTED);
 
+    char hdr_line[160];
     if (sv && sv->user_count > 0) {
-        const VesperUser* u = &sv->users[sv->selected_user];
-        char acc[96];
-        snprintf(acc, sizeof(acc), "Account:  %s   (%zu of %zu)   -   Press [ZL/ZR] to change",
-                 u->nickname, sv->selected_user + 1, sv->user_count);
-        draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 182, acc, COL_TEXT);
-
-        char slot[96];
-        snprintf(slot, sizeof(slot), "Active save slot:  %.64s", sv->active_owner);
-        draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 212, slot, COL_CYAN);
-
-        const char* toggle_lbl = sv->auto_swap_enabled
-            ? "Auto Save-Swap: ON   (Press A to turn OFF)"
-            : "Auto Save-Swap: OFF  (Press A to turn ON)";
-        draw_pill(fb, sp, &FONT_SM, LIST_X + 28, 250, toggle_lbl,
-                  sv->auto_swap_enabled ? COL_GREEN_BG : COL_AMBER_BG,
-                  sv->auto_swap_enabled ? COL_GREEN : COL_AMBER,
-                  sv->auto_swap_enabled ? COL_GREEN : COL_AMBER);
+        snprintf(hdr_line, sizeof(hdr_line), "Host: %.26s (%s)  |  User: %.16s (%zu/%zu)  |  Slot: %.20s",
+                 host_name ? host_name : (host_tid[0] ? host_tid : "None"),
+                 h ? (h->is_switch1 ? "SW1" : "SW2") : "-",
+                 sv->users[sv->selected_user].nickname, sv->selected_user + 1, sv->user_count,
+                 sv->active_owner);
     } else {
-        draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 194,
-                     "Account list unavailable. Launch your Host title with an empty secondary profile.", COL_AMBER);
+        snprintf(hdr_line, sizeof(hdr_line), "Host: %.28s  |  No Switch 2 account found (empty profile recommended)",
+                 host_name ? host_name : (host_tid[0] ? host_tid : "None"));
+    }
+    draw_text_trunc(fb, sp, &FONT_SM, LIST_X + 24, 102, hdr_line, COL_CYAN, ROW_W - 48);
+
+    size_t sel = kh ? (kh->sys_sel % 6) : 0;
+    const int col_w = (ROW_W - 60) / 2;
+    const int col_x[2] = { LIST_X + 24, LIST_X + 36 + col_w };
+    const int row_y[3] = { 138, 210, 282 };
+
+    const char* titles[6] = {
+        "Auto Save-Swap",
+        "Restore _stock Save",
+        "Restore Factory Backup",
+        "kaihen.ini: LayeredFS",
+        "kaihen.ini: Override Key",
+        "kaihen.ini: Cheat Attach"
+    };
+    char vals[6][40];
+    uint32_t vcol[6];
+
+    snprintf(vals[0], sizeof(vals[0]), "%s", (sv && sv->auto_swap_enabled) ? "ON" : "OFF");
+    vcol[0] = (sv && sv->auto_swap_enabled) ? COL_GREEN : COL_AMBER;
+
+    snprintf(vals[1], sizeof(vals[1]), "%s", (sv && strcmp(sv->active_owner, "_stock") == 0) ? "Already _stock" : "Press A");
+    vcol[1] = (sv && strcmp(sv->active_owner, "_stock") == 0) ? COL_MUTED : COL_CYAN;
+
+    snprintf(vals[2], sizeof(vals[2]), "%s", has_init_bak ? "Available (A)" : "None yet");
+    vcol[2] = has_init_bak ? COL_AMBER : COL_DIM;
+
+    snprintf(vals[3], sizeof(vals[3]), "%s", (!kh || kh->ini.layeredfs_enabled) ? "ON" : "OFF");
+    vcol[3] = (!kh || kh->ini.layeredfs_enabled) ? COL_GREEN : COL_RED;
+
+    snprintf(vals[4], sizeof(vals[4]), "%s", (kh && kh->ini.override_key[0]) ? kh->ini.override_key : "R");
+    vcol[4] = COL_CYAN;
+
+    snprintf(vals[5], sizeof(vals[5]), "%s", (kh && kh->ini.attach_enabled) ? "ON" : "OFF");
+    vcol[5] = (kh && kh->ini.attach_enabled) ? COL_PURPLE : COL_MUTED;
+
+    for (size_t i = 0; i < 6; i++) {
+        int cx = col_x[i / 3];
+        int cy = row_y[i % 3];
+        bool is_sel = (i == sel);
+        draw_card(fb, sp, cx, cy, col_w, 60, 10, is_sel ? 2 : 1,
+                  is_sel ? COL_CYAN : COL_BORDER,
+                  is_sel ? COL_CARD_HOVER : COL_CARD_DEEP, false);
+        draw_text_trunc(fb, sp, &FONT_SM, cx + 16, cy + 18, titles[i],
+                        is_sel ? COL_TEXT : COL_MUTED, col_w - 150);
+        int vw = text_width(&FONT_SM, vals[i]) + 22;
+        draw_pill(fb, sp, &FONT_SM, cx + col_w - vw - 12, cy + 14, vals[i],
+                  COL_CARD, vcol[i], vcol[i]);
     }
 
-    /* Card 2: System Health & Diagnostics */
-    draw_card(fb, sp, LIST_X, 324, ROW_W, 252, 16, 1, COL_BORDER, COL_CARD, true);
-    draw_text_aa(fb, sp, &FONT_MD, LIST_X + 28, 342, "System Health & Diagnostics", COL_TEXT);
+    /* Card 2: System Health & Diagnostics (y=376..578) */
+    draw_card(fb, sp, LIST_X, 376, ROW_W, 202, 16, 1, COL_BORDER, COL_CARD, true);
+    draw_text_aa(fb, sp, &FONT_MD, LIST_X + 28, 390, "System Health & Diagnostics", COL_TEXT);
 
     char ver_pill[32];
     snprintf(ver_pill, sizeof(ver_pill), "v%s", VESPER_VERSION_STR);
     int vpw = text_width(&FONT_SM, ver_pill) + 28;
-    draw_pill(fb, sp, &FONT_SM, LIST_X + ROW_W - vpw - 24, 340, ver_pill, COL_CYAN_BG, COL_CYAN, COL_CYAN);
+    draw_pill(fb, sp, &FONT_SM, LIST_X + ROW_W - vpw - 24, 388, ver_pill, COL_CYAN_BG, COL_CYAN, COL_CYAN);
 
     bool kh_patched_28 = (kh && kh->has_native_lfs && kh->has_meta_merge && kh->has_direct_romfs);
     bool kh_partial_28 = (kh && kh->has_native_lfs && (kh->has_meta_merge || kh->has_direct_romfs));
     const char* kh_str = (kh && kh->open && kh->has_fs_helpers) ? "Patched kaiHEN Active (NS2LFS02 Ready)"
-                       : kh_patched_28 ? "kaiHEN 20261128+ Patched (MetaMerge + DirectRomfs)"
-                       : kh_partial_28 ? "kaiHEN 20261128+ Patched (MetaMerge)"
-                       : (kh && kh->has_native_lfs) ? "kaiHEN 20261128+ Stock (limited: large romfs / meta.bin)"
-                       : (kh && kh->open) ? "Stock kaiHEN (Update to 20261128+ or Patch)"
+                       : kh_patched_28 ? "kaiHEN 20261201+ Patched (MetaMerge + DirectRomfs)"
+                       : kh_partial_28 ? "kaiHEN 20261201+ Patched (MetaMerge)"
+                       : (kh && kh->has_native_lfs) ? "kaiHEN 20261128+ Stock (romfs.replace OK / no meta.bin)"
+                       : (kh && kh->open) ? "Stock kaiHEN (Update to 20261201+ or Patch)"
                        : "kaiHEN Not Detected";
     uint32_t kh_col = (kh && ((kh->open && kh->has_fs_helpers) || kh_partial_28)) ? COL_GREEN : COL_AMBER;
-    draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 386, "kaiHEN:", COL_MUTED);
-    draw_text_aa(fb, sp, &FONT_SM, LIST_X + 160, 386, kh_str, kh_col);
+    draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 428, "kaiHEN:", COL_MUTED);
+    draw_text_trunc(fb, sp, &FONT_SM, LIST_X + 150, 428, kh_str, kh_col, ROW_W - 180);
 
     bool kh_lfs_active = (kh && kh->has_native_lfs && vesper_kaihen_lfs_has_any_active(NULL, 0));
     const char* fs_str = (rs && rs->installed && rs->active_count > 0) ? "Hot-Swap Active (Zero Reboot)"
                        : kh_lfs_active ? (kh_patched_28 ? "Patched Native LFS Active (DirectRomfs + MetaMerge)"
-                                                        : "Stock Native LFS Active (Patch kaiHEN recommended)")
+                                                        : "Stock Native LFS Active (romfs.replace enabled)")
                        : kh_patched_28 ? "Patched Native LFS Ready (DirectRomfs + MetaMerge)"
-                       : (kh && kh->has_native_lfs) ? "Stock Native LFS Ready (Patch kaiHEN for full compat)"
+                       : (kh && kh->has_native_lfs) ? "Stock Native LFS Ready (romfs.replace enabled)"
                        : (rs && rs->installed) ? "Paused (Stock Unmodded Mode)"
                        : "Not Loaded Yet (Pick a game in Games tab)";
     uint32_t fs_col = ((rs && rs->installed && rs->active_count > 0) || (kh_lfs_active && kh_partial_28)) ? COL_CYAN
                     : kh_partial_28 ? COL_GREEN
                     : (kh && kh->has_native_lfs) ? COL_AMBER : COL_TEXT;
-    draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 418, "FS Engine:", COL_MUTED);
-    draw_text_aa(fb, sp, &FONT_SM, LIST_X + 160, 418, fs_str, fs_col);
+    draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 456, "FS Engine:", COL_MUTED);
+    draw_text_trunc(fb, sp, &FONT_SM, LIST_X + 150, 456, fs_str, fs_col, ROW_W - 180);
 
     /* MicroSD Free / Total space */
     char sd_str[96] = "Unavailable";
@@ -778,8 +820,8 @@ static void render_saves_view(uint32_t* fb, uint32_t sp,
         sd_col = (sd_space->free_bytes < (2ULL << 30)) ? COL_RED
                : (sd_space->free_bytes < (10ULL << 30)) ? COL_AMBER : COL_GREEN;
     }
-    draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 450, "MicroSD:", COL_MUTED);
-    draw_text_aa(fb, sp, &FONT_SM, LIST_X + 160, 450, sd_str, sd_col);
+    draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 484, "MicroSD:", COL_MUTED);
+    draw_text_aa(fb, sp, &FONT_SM, LIST_X + 150, 484, sd_str, sd_col);
 
     /* Library Health Summary */
     size_t n_sw2 = 0, n_sw1 = 0, n_meta = 0, n_ips = 0, n_icons = 0;
@@ -798,11 +840,11 @@ static void render_saves_view(uint32_t* fb, uint32_t sp,
     char lib_str[128];
     snprintf(lib_str, sizeof(lib_str), "%zu SW2  |  %zu SW1  |  %zu meta.bin  |  %zu IPS  |  %zu icons",
              n_sw2, n_sw1, n_meta, n_ips, n_icons);
-    draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 482, "Library:", COL_MUTED);
-    draw_text_trunc(fb, sp, &FONT_SM, LIST_X + 160, 482, lib_str, COL_TEXT, ROW_W - 190);
+    draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 512, "Library:", COL_MUTED);
+    draw_text_trunc(fb, sp, &FONT_SM, LIST_X + 150, 512, lib_str, COL_TEXT, ROW_W - 180);
 
-    draw_pill(fb, sp, &FONT_SM, LIST_X + 28, 524, "Press [B]  Test FS & Save Access (Safe Read-Only)",
-              COL_CARD_DEEP, COL_BORDER_HI, COL_TEXT);
+    draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 544,
+                 "Tip: [D-Pad+A] Toggle/Restore  |  [ZR] Switch Host  |  [ZL] Account  |  [B] Safe Check  |  kaihen.ini applies next boot.", COL_DIM);
 }
 
 static void render_guide_view(uint32_t* fb, uint32_t sp) {
@@ -909,7 +951,7 @@ void vesper_gui_render(KaiVesperTab active_tab,
     /* Main Right View */
     if (active_tab == TAB_LIBRARY)      render_games_view(fb, sp, rs, cat, cc, host_idx, prof_idx);
     else if (active_tab == TAB_HOSTS)   render_hosts_view(fb, sp, cc, host_filter, ct_idx);
-    else if (active_tab == TAB_SYSTEM)  render_saves_view(fb, sp, kh, rs, sv, cat, sd_space);
+    else if (active_tab == TAB_SYSTEM)  render_saves_view(fb, sp, kh, rs, sv, cat, cc, host_idx, sd_space);
     else                                render_guide_view(fb, sp);
 
     if (active_tab == TAB_LIBRARY && patch_modal && patch_modal->open &&
@@ -953,9 +995,12 @@ void vesper_gui_render(KaiVesperTab active_tab,
         bx += draw_btn_hint(fb, sp, bx, by, "X", COL_PURPLE_BG, COL_PURPLE, "Filter SW1/SW2", COL_TEXT);
         bx += draw_btn_hint(fb, sp, bx, by, "Y", COL_CARD, COL_TEXT, "Rescan Console", COL_MUTED);
     } else if (active_tab == TAB_SYSTEM) {
-        bx += draw_btn_hint(fb, sp, bx, by, "A", COL_CYAN, COL_BG, "Toggle Auto-Save", COL_TEXT);
-        bx += draw_btn_hint(fb, sp, bx, by, "ZL/ZR", COL_CARD, COL_TEXT, "Switch Account", COL_TEXT);
-        bx += draw_btn_hint(fb, sp, bx, by, "B", COL_CARD, COL_TEXT, "Run Safe Check", COL_TEXT);
+        bx += draw_btn_hint(fb, sp, bx, by, "A", COL_CYAN, COL_BG, "Select / Toggle", COL_TEXT);
+        if (cat && cat->host_count > 1) {
+            bx += draw_btn_hint(fb, sp, bx, by, "ZR", COL_PURPLE_BG, COL_PURPLE, "Host", COL_TEXT);
+        }
+        bx += draw_btn_hint(fb, sp, bx, by, "ZL", COL_CARD, COL_TEXT, "Account", COL_TEXT);
+        bx += draw_btn_hint(fb, sp, bx, by, "B", COL_CARD, COL_TEXT, "Safe Check", COL_TEXT);
     }
     draw_btn_hint(fb, sp, GUI_WIDTH - 134, by, "+", COL_CARD, COL_TEXT, "Exit", COL_TEXT);
 

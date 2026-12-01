@@ -43,6 +43,7 @@ typedef struct {
     bool has_meta_bin;
 
     bool has_romfs_bin;
+    bool romfs_is_split;                 /* true when romfs.bin is a FAT32 split folder (00, 01, ...) */
     char romfs_bin_path[VESPER_MAX_PATH];
     uint64_t romfs_bin_size;
 

@@ -35,3 +35,13 @@ bool vesper_kaihen_lfs_deactivate(uint64_t host_tid, char* err_buf, size_t err_l
 
 /* Deactivates all KaiVesper-staged games of a given generation (SW1 01... or SW2 04...). */
 bool vesper_kaihen_lfs_deactivate_gen(bool is_switch1, char* err_buf, size_t err_len);
+
+/* kaiHEN 20261201+ configuration (sdmc:/kaihen/config/kaihen.ini) */
+typedef struct {
+    bool layeredfs_enabled;
+    bool attach_enabled;
+    char override_key[16];  /* R, ZR, L, ZL, PLUS, MINUS, etc. */
+} VesperKaihenIni;
+
+void vesper_kaihen_ini_load(VesperKaihenIni* out);
+bool vesper_kaihen_ini_save(const VesperKaihenIni* cfg);

@@ -25,12 +25,16 @@ typedef struct {
     uint64_t free_address;
 } VesperMemInfo;
 
+#include "kaihen_lfs.h"
+
 typedef struct {
     bool open;
     bool has_fs_helpers;
     bool has_native_lfs;    /* true on kaiHEN 20261128+ with built-in LayeredFS */
     bool has_meta_merge;    /* true when KaiVesper MetaMerge patch is active in status.txt */
     bool has_direct_romfs;  /* true when KaiVesper DirectRomfs patch is active in status.txt */
+    VesperKaihenIni ini;    /* sdmc:/kaihen/config/kaihen.ini settings */
+    size_t sys_sel;         /* Selected action row in Saves & System tab (0..5) */
     Service hen;
     Service dmnt;
     Handle fs_proc;

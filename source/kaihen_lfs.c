@@ -332,9 +332,11 @@ bool vesper_kaihen_lfs_deactivate(uint64_t host_tid, char* err_buf, size_t err_l
         return true; /* nothing staged by KaiVesper for this Host */
     }
 
-    char content_dir[320], exefs_dir[340];
+    char content_dir[320], exefs_dir[340], replace_flag[340];
     snprintf(content_dir, sizeof(content_dir), "%s/%s", KAIHEN_CONTENTS, fid);
     snprintf(exefs_dir, sizeof(exefs_dir), "%s/exefs", content_dir);
+    snprintf(replace_flag, sizeof(replace_flag), "%s/romfs.replace", content_dir);
+    unlink(replace_flag);
     remove_generated_stubs(fid, exefs_dir);
 
     mkdir_p(src_dir);
@@ -411,6 +413,23 @@ bool vesper_kaihen_lfs_activate(uint64_t host_tid, const VesperProfile* prof,
     if (dir_exists(exefs_dir)) {
         create_missing_stubs(fid, exefs_dir);
     }
+
+    /* Official kaiHEN 20261201+ native full-RomFS replacement flag:
+     * An empty romfs.replace beside romfs.bin tells stock kaiHEN to replace the whole RomFS
+     * directly (<1ms, unlimited files/GB, zero 6 MiB/10s composer limit!) for full-game profiles. */
+    char romfs_bin_p[340], romfs_dir_p[340], main_p[360], nsp_p[340], replace_p[340];
+    snprintf(romfs_bin_p, sizeof(romfs_bin_p), "%s/romfs.bin", content_dir);
+    snprintf(romfs_dir_p, sizeof(romfs_dir_p), "%s/romfs", content_dir);
+    snprintf(main_p, sizeof(main_p), "%s/main", exefs_dir);
+    snprintf(nsp_p, sizeof(nsp_p), "%s/exefs.nsp", content_dir);
+    snprintf(replace_p, sizeof(replace_p), "%s/romfs.replace", content_dir);
+    if (path_exists(romfs_bin_p) && !dir_exists(romfs_dir_p) && (path_exists(main_p) || path_exists(nsp_p))) {
+        FILE* rf = fopen(replace_p, "wb");
+        if (rf) fclose(rf);
+    } else {
+        unlink(replace_p);
+    }
+
     sync_vesper_kaihen_patches(fid, prof);
 
     FILE* f = fopen(cfg, "w");
@@ -420,5 +439,124 @@ bool vesper_kaihen_lfs_activate(uint64_t host_tid, const VesperProfile* prof,
     }
     fprintf(f, "src_dir=%s\nname=%s\n", prof->dir_mount, prof->name);
     fclose(f);
+    return true;
+}
+
+#define KAIHEN_INI_DIR  "sdmc:/kaihen/config"
+#define KAIHEN_INI_PATH "sdmc:/kaihen/config/kaihen.ini"
+
+static char* trim_ws(char* s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) s[--n] = '\0';
+    return s;
+}
+
+void vesper_kaihen_ini_load(VesperKaihenIni* out) {
+    if (!out) return;
+    out->layeredfs_enabled = true;
+    out->attach_enabled = false;
+    snprintf(out->override_key, sizeof(out->override_key), "R");
+
+    FILE* f = fopen(KAIHEN_INI_PATH, "r");
+    if (!f) return;
+
+    char sec[64] = "";
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        /* Strip inline comments starting with ; or # */
+        for (char* c = line; *c; c++) {
+            if (*c == '#' || (*c == ';' && (c == line || c[-1] == ' ' || c[-1] == '\t'))) {
+                *c = '\0';
+                break;
+            }
+        }
+        char* t = trim_ws(line);
+        if (!t[0]) continue;
+        if (t[0] == '[') {
+            char* end = strchr(t, ']');
+            if (end) {
+                *end = '\0';
+                snprintf(sec, sizeof(sec), "%s", trim_ws(t + 1));
+                for (char* c = sec; *c; c++) *c = (char)tolower((unsigned char)*c);
+            }
+            continue;
+        }
+        char* eq = strchr(t, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char* k = trim_ws(t);
+        char* v = trim_ws(eq + 1);
+        for (char* c = k; *c; c++) *c = (char)tolower((unsigned char)*c);
+
+        if (strcmp(sec, "layeredfs") == 0 && strcmp(k, "enabled") == 0) {
+            out->layeredfs_enabled = !(strcmp(v, "0") == 0 || str_contains_ci(v, "false"));
+        } else if (strcmp(sec, "modules") == 0 && strcmp(k, "attach") == 0) {
+            out->attach_enabled = (strcmp(v, "1") == 0 || str_contains_ci(v, "true"));
+        } else if (strcmp(sec, "hbloader") == 0 && strcmp(k, "override_key") == 0 && v[0]) {
+            snprintf(out->override_key, sizeof(out->override_key), "%.15s", v);
+            for (char* c = out->override_key; *c; c++) *c = (char)toupper((unsigned char)*c);
+        }
+    }
+    fclose(f);
+}
+
+bool vesper_kaihen_ini_save(const VesperKaihenIni* cfg) {
+    if (!cfg) return false;
+    mkdir_p(KAIHEN_INI_DIR);
+
+    /* Preserve any extra custom sections ([game.*], [log], etc.) from existing kaihen.ini */
+    char extra[4096];
+    size_t extra_len = 0;
+    extra[0] = '\0';
+    FILE* in = fopen(KAIHEN_INI_PATH, "r");
+    if (in) {
+        char sec[64] = "";
+        bool keep_sec = false;
+        char line[256];
+        while (fgets(line, sizeof(line), in)) {
+            char copy[256];
+            snprintf(copy, sizeof(copy), "%s", line);
+            char* t = trim_ws(copy);
+            if (t[0] == '[') {
+                char* end = strchr(t, ']');
+                if (end) {
+                    *end = '\0';
+                    snprintf(sec, sizeof(sec), "%s", trim_ws(t + 1));
+                    for (char* c = sec; *c; c++) *c = (char)tolower((unsigned char)*c);
+                    keep_sec = (strcmp(sec, "layeredfs") != 0 &&
+                                strcmp(sec, "modules") != 0 &&
+                                strcmp(sec, "hbloader") != 0);
+                }
+            }
+            if (keep_sec) {
+                size_t l = strlen(line);
+                if (extra_len + l + 1 < sizeof(extra)) {
+                    memcpy(extra + extra_len, line, l);
+                    extra_len += l;
+                    extra[extra_len] = '\0';
+                }
+            }
+        }
+        fclose(in);
+    }
+
+    FILE* out = fopen(KAIHEN_INI_PATH, "w");
+    if (!out) return false;
+    fprintf(out,
+            "; Managed by KaiVesper (changes apply on next kaiHEN start)\n"
+            "[layeredfs]\n"
+            "enabled = %d\n\n"
+            "[hbloader]\n"
+            "override_key = %s\n\n"
+            "[modules]\n"
+            "attach = %d\n",
+            cfg->layeredfs_enabled ? 1 : 0,
+            cfg->override_key[0] ? cfg->override_key : "R",
+            cfg->attach_enabled ? 1 : 0);
+    if (extra_len > 0) {
+        fprintf(out, "\n%s", extra);
+    }
+    fclose(out);
     return true;
 }

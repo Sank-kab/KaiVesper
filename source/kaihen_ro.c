@@ -27,6 +27,7 @@ Result vesper_kaihen_open(VesperKaihenCtx* ctx) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->fs_proc = INVALID_HANDLE;
     ctx->fs_root = INVALID_HANDLE;
+    vesper_kaihen_ini_load(&ctx->ini);
 
     Service ro = {0};
     Result rc = kaihenGetRoSession(&ro);

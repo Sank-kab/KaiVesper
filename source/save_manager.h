@@ -40,3 +40,11 @@ bool vesper_save_probe_readonly(VesperSaveCtx* ctx, uint64_t host_tid, const cha
  * _stock_initial_backup copy the very first time _stock is backed up. */
 bool vesper_save_swap_profile(VesperSaveCtx* ctx, uint64_t host_tid, const char* host_tid_str,
                               const char* target_profile, char* err_buf, size_t err_len);
+
+/* Returns true if the permanent _stock_initial_backup directory exists for (host, selected user). */
+bool vesper_save_has_initial_backup(const VesperSaveCtx* ctx, const char* host_tid_str);
+
+/* Emergency recovery: restores the permanent untouched _stock_initial_backup directly into save:/
+ * (and updates _stock + .active_save). Works even when Auto Save-Swap is OFF. */
+bool vesper_save_restore_initial_backup(VesperSaveCtx* ctx, uint64_t host_tid, const char* host_tid_str,
+                                        char* err_buf, size_t err_len);
