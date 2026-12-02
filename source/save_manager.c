@@ -127,6 +127,15 @@ static int copy_tree(const char* src_dir, const char* dst_dir, size_t* copied_fi
         } else if (S_ISREG(st.st_mode)) {
             if (copy_file_verified(s, t, logf) != 0) { rc = -1; break; }
             if (copied_files) (*copied_files)++;
+            /* Commit save:/ after each file so large multi-file saves (e.g. 64 MB+) never overflow the save journal! */
+            if (strncmp(dst_dir, SAVE_MOUNT, strlen(SAVE_MOUNT)) == 0) {
+                Result crc = fsdevCommitDevice(SAVE_DEV_NAME);
+                if (R_FAILED(crc)) {
+                    slog(logf, "  [ERR] commit save:/ after '%s': 0x%x", t, crc);
+                    rc = -1;
+                    break;
+                }
+            }
         }
     }
     closedir(d);
@@ -366,7 +375,7 @@ bool vesper_save_swap_profile(VesperSaveCtx* ctx, uint64_t host_tid, const char*
     clear_dir_contents(bak_dir, true);
     slog(logf, "[OK] Backed up %zu file(s) from save:/ -> %s", backed_up, cur_dir);
 
-    /* 3. Clear save:/ now that backup is 100% verified on SD */
+    /* 3. Clear save:/ now that backup is 100% verified on SD, then commit so journal space is freed */
     if (clear_dir_contents(SAVE_MOUNT, false) != 0) {
         fsdevUnmountDevice(SAVE_DEV_NAME);
         snprintf(err_buf, err_len, "Failed clearing save:/ (backup is safe on SD!).");
@@ -374,6 +383,7 @@ bool vesper_save_swap_profile(VesperSaveCtx* ctx, uint64_t host_tid, const char*
         if (logf) fclose(logf);
         return false;
     }
+    fsdevCommitDevice(SAVE_DEV_NAME);
 
     /* 4. Restore target profile's save from SD (if any exists yet) */
     char tgt_dir[448];
@@ -458,6 +468,7 @@ bool vesper_save_restore_initial_backup(VesperSaveCtx* ctx, uint64_t host_tid, c
         if (logf) fclose(logf);
         return false;
     }
+    fsdevCommitDevice(SAVE_DEV_NAME);
 
     size_t restored = 0;
     if (copy_tree(init_bak, SAVE_MOUNT, &restored, logf) != 0) {

@@ -1,6 +1,6 @@
 # KaiVesper
 
-**Native Switch 2 hbmenu application (`kaivesper.nro`) for `kaiHEN 20261201.1+` Built-in LayeredFS & legacy patched `kaiHEN`** — by **sank-kab** *(v0.5.0-beta)*
+**Native Switch 2 hbmenu application (`kaivesper.nro`) for `kaiHEN 20261201.1+` Built-in LayeredFS & legacy patched `kaiHEN`** — by **sank-kab** *(v0.5.1-beta)*
 
 > [!CAUTION]
 > ### Anti-Piracy & Legal Disclaimer

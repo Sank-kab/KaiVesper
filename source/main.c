@@ -622,11 +622,13 @@ int main(int argc, char** argv) {
             const VesperHost* h = &cat->hosts[host_idx];
             char err[200] = {0};
 
-            if (sv.user_count > 0 && (sv.auto_swap_enabled || strcmp(sv.active_owner, "_stock") != 0)) {
+            bool want_save_restore = (sv.user_count > 0) &&
+                                     (tab == TAB_SYSTEM ? true : sv.auto_swap_enabled);
+            if (want_save_restore) {
                 snprintf(status, sizeof(status), "Restoring _stock save for %s...", h->title_id_str);
                 vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
                 if (!vesper_save_swap_profile(&sv, h->title_id, h->title_id_str, "_stock", err, sizeof(err))) {
-                    snprintf(status, sizeof(status), "Restore _stock save failed: %.180s", err);
+                    snprintf(status, sizeof(status), "Restore _stock save failed: %.150s ([-] to bypass)", err);
                     kind = TOAST_ERR;
                     dirty = true;
                     goto next_frame;
