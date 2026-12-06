@@ -58,12 +58,18 @@ typedef struct {
     /* Optional metadata & Host compatibility info from vesper.info + icon.jpg */
     uint32_t* icon_rgba;                 /* heap-allocated VESPER_ICON_SZ^2 RGBA8888, or NULL */
     bool has_vesper_info;
+    uint64_t game_tid;
     uint32_t req_save_mb;
     uint32_t req_cache_mb;
     uint32_t req_bcat_mb;
     uint32_t req_sys_res_mb;
+    uint32_t req_rem_mem_mb;
     bool req_ldn;
     bool req_nfc;
+    bool req_device_save;
+    bool is_s2e_game;                    /* true for Switch 2 Edition (0400...001) titles needing an S2E Host */
+    uint8_t aoc_count;
+    bool has_p0_romfs;
     char sac_special[96];
 
     bool kaihen_lfs_active;              /* true when currently staged in sdmc:/kaihen/contents/<TID>/ */
@@ -72,9 +78,10 @@ typedef struct {
 } VesperProfile;
 
 typedef struct {
-    char title_id_str[17];            /* 16-hex lowercase (01... = Switch 1, 04... = Switch 2) */
+    char title_id_str[17];            /* 16-hex lowercase (01... = SW1, 04... = SW2/S2E, or "" if Host unset) */
     uint64_t title_id;
     bool is_switch1;
+    bool is_s2e;                      /* true for Switch 2 Edition section (bound to S2E Host) */
     VesperProfile profiles[VESPER_MAX_PROFILES];
     size_t profile_count;
 } VesperHost;
@@ -85,8 +92,8 @@ typedef struct {
 } VesperCatalog;
 
 /* Scans sdmc:/ns2jb-modloader/contents/<HOST_TITLE_ID>/games/<PROFILE>/
- * plus universal sdmc:/ns2jb-modloader/sw1/<PROFILE>/ and sw2/<PROFILE>/ bound to selected hosts. */
-int vesper_scan_sd(VesperCatalog* out, const char* sw1_host_tid, const char* sw2_host_tid);
+ * plus universal sdmc:/ns2jb-modloader/sw1/, sw2/, and s2e/ bound to selected hosts. */
+int vesper_scan_sd(VesperCatalog* out, const char* sw1_host_tid, const char* sw2_host_tid, const char* s2e_host_tid);
 
 /* Frees any heap-allocated icon thumbnails owned by the catalog. */
 void vesper_catalog_free(VesperCatalog* cat);

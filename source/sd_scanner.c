@@ -143,6 +143,13 @@ static void parse_vesper_info(VesperProfile* prof, const char* info_path) {
             if (clean[0]) snprintf(prof->display_name, sizeof(prof->display_name), "%s", clean);
         } else if (strcmp(k, "version") == 0) {
             sanitize_ascii_line(v, prof->version, sizeof(prof->version));
+        } else if (strcmp(k, "title_id") == 0) {
+            prof->game_tid = strtoull(v, NULL, 16);
+            if (((prof->game_tid >> 56) == 0x04ULL) && ((prof->game_tid & 0xFFFULL) != 0)) {
+                prof->is_s2e_game = true;
+            }
+        } else if (strcmp(k, "is_s2e") == 0) {
+            if (atoi(v) != 0) prof->is_s2e_game = true;
         } else if (strcmp(k, "save_mb") == 0) {
             prof->req_save_mb = (uint32_t)strtoul(v, NULL, 10);
         } else if (strcmp(k, "cache_mb") == 0) {
@@ -151,10 +158,17 @@ static void parse_vesper_info(VesperProfile* prof, const char* info_path) {
             prof->req_bcat_mb = (uint32_t)strtoul(v, NULL, 10);
         } else if (strcmp(k, "sys_res_mb") == 0) {
             prof->req_sys_res_mb = (uint32_t)strtoul(v, NULL, 10);
+        } else if (strcmp(k, "rem_mem_mb") == 0) {
+            prof->req_rem_mem_mb = (uint32_t)strtoul(v, NULL, 10);
         } else if (strcmp(k, "ldn") == 0) {
             prof->req_ldn = (atoi(v) != 0);
         } else if (strcmp(k, "nfc") == 0) {
             prof->req_nfc = (atoi(v) != 0);
+        } else if (strcmp(k, "device_save") == 0) {
+            prof->req_device_save = (atoi(v) != 0);
+        } else if (strcmp(k, "aoc_count") == 0) {
+            uint8_t ac = (uint8_t)strtoul(v, NULL, 10);
+            if (ac > prof->aoc_count) prof->aoc_count = ac;
         } else if (strcmp(k, "sac_special") == 0) {
             sanitize_ascii_line(v, prof->sac_special, sizeof(prof->sac_special));
         }
@@ -162,10 +176,18 @@ static void parse_vesper_info(VesperProfile* prof, const char* info_path) {
     fclose(f);
 }
 
+static int host_sort_rank(const VesperHost* h) {
+    if (h->is_switch1) return 2;
+    if (h->is_s2e)     return 1;
+    return 0;
+}
+
 static int cmp_hosts(const void* a, const void* b) {
     const VesperHost* ha = (const VesperHost*)a;
     const VesperHost* hb = (const VesperHost*)b;
-    if (ha->is_switch1 != hb->is_switch1) return ha->is_switch1 ? 1 : -1;
+    int ra = host_sort_rank(ha);
+    int rb = host_sort_rank(hb);
+    if (ra != rb) return ra - rb;
     return strcmp(ha->title_id_str, hb->title_id_str);
 }
 
@@ -353,6 +375,23 @@ static bool scan_profile_dir(VesperProfile* prof, const char* name, const char* 
         snprintf(prof->romfs_dir_rel, sizeof(prof->romfs_dir_rel), "%s", romfs_rel);
     }
 
+    /* Scan for optional AOC / Upgrade Pack images (aoc_XXX.romfs.bin) & S2E program0 (romfs_p0.bin) */
+    {
+        DIR* pd = opendir(payload_mount);
+        if (pd) {
+            struct dirent* pe;
+            while ((pe = readdir(pd)) != NULL) {
+                if (is_ignored(pe->d_name)) continue;
+                if (str_eq_ci(pe->d_name, "romfs_p0.bin")) {
+                    prof->has_p0_romfs = true;
+                } else if (strncmp(pe->d_name, "aoc_", 4) == 0 && ends_with_ci(pe->d_name, ".romfs.bin")) {
+                    if (prof->aoc_count < 64) prof->aoc_count++;
+                }
+            }
+            closedir(pd);
+        }
+    }
+
     char patch_mount[VESPER_MAX_PATH], patch_rel[VESPER_MAX_PATH];
     snprintf(patch_mount, sizeof(patch_mount), "%s/exefs_patches", mount_dir);
     snprintf(patch_rel, sizeof(patch_rel), "%s/exefs_patches", rel_dir);
@@ -371,25 +410,31 @@ static bool scan_profile_dir(VesperProfile* prof, const char* name, const char* 
     return prof->ok;
 }
 
-static VesperHost* find_or_add_host(VesperCatalog* out, const char* tid_str) {
-    if (!tid_str || !is_title_id(tid_str)) return NULL;
-    char low[17];
-    for (int i = 0; i < 16; i++) low[i] = (char)tolower((unsigned char)tid_str[i]);
-    low[16] = '\0';
+static VesperHost* find_or_add_host(VesperCatalog* out, const char* tid_str, bool is_switch1, bool is_s2e) {
+    char low[17] = {0};
+    if (tid_str && is_title_id(tid_str)) {
+        for (int i = 0; i < 16; i++) low[i] = (char)tolower((unsigned char)tid_str[i]);
+        low[16] = '\0';
+    }
     for (size_t i = 0; i < out->host_count; i++) {
-        if (strcmp(out->hosts[i].title_id_str, low) == 0) return &out->hosts[i];
+        if (out->hosts[i].is_switch1 == is_switch1 && out->hosts[i].is_s2e == is_s2e &&
+            strcmp(out->hosts[i].title_id_str, low) == 0) {
+            return &out->hosts[i];
+        }
     }
     if (out->host_count >= VESPER_MAX_HOSTS) return NULL;
     VesperHost* h = &out->hosts[out->host_count++];
     memset(h, 0, sizeof(*h));
     memcpy(h->title_id_str, low, 17);
-    h->title_id = strtoull(low, NULL, 16);
-    h->is_switch1 = (low[0] == '0' && low[1] == '1');
+    h->title_id = low[0] ? strtoull(low, NULL, 16) : 0;
+    h->is_switch1 = is_switch1;
+    h->is_s2e = is_s2e;
     return h;
 }
 
-static void scan_universal_folder(VesperCatalog* out, const char* sub, const char* host_tid) {
-    if (!host_tid || !is_title_id(host_tid)) return;
+static void scan_universal_folder(VesperCatalog* out, const char* sub,
+                                  const char* sw1_host_tid, const char* sw2_host_tid, const char* s2e_host_tid,
+                                  bool is_sw1, bool force_s2e) {
     char mount_dir[VESPER_MAX_PATH], rel_dir[VESPER_MAX_PATH];
     snprintf(mount_dir, sizeof(mount_dir), "%s/%s", SD_ROOT_MOUNT, sub);
     snprintf(rel_dir, sizeof(rel_dir), "%s/%s", SD_ROOT_REL, sub);
@@ -400,7 +445,6 @@ static void scan_universal_folder(VesperCatalog* out, const char* sub, const cha
     VesperProfile* tmp_prof = (VesperProfile*)calloc(1, sizeof(VesperProfile));
     if (!tmp_prof) { closedir(d); return; }
 
-    VesperHost* host = NULL;
     struct dirent* ent;
     while ((ent = readdir(d)) != NULL) {
         if (is_ignored(ent->d_name)) continue;
@@ -411,21 +455,27 @@ static void scan_universal_folder(VesperCatalog* out, const char* sub, const cha
         if (stat(pm, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
 
         if (!scan_profile_dir(tmp_prof, ent->d_name, pm, pr)) continue;
-        if (!host) host = find_or_add_host(out, host_tid);
+        if (force_s2e) tmp_prof->is_s2e_game = true;
+
+        VesperHost* host = NULL;
+        if (is_sw1) {
+            host = find_or_add_host(out, sw1_host_tid, true, false);
+        } else if (tmp_prof->is_s2e_game) {
+            host = find_or_add_host(out, s2e_host_tid, false, true);
+        } else {
+            host = find_or_add_host(out, sw2_host_tid, false, false);
+        }
+
         if (!host || host->profile_count >= VESPER_MAX_PROFILES) {
             free(tmp_prof->icon_rgba);
             tmp_prof->icon_rgba = NULL;
-            break;
+            continue;
         }
         host->profiles[host->profile_count++] = *tmp_prof;
         tmp_prof->icon_rgba = NULL;
     }
     free(tmp_prof);
     closedir(d);
-
-    if (host && host->profile_count > 1) {
-        qsort(host->profiles, host->profile_count, sizeof(VesperProfile), cmp_profiles);
-    }
 }
 
 void vesper_catalog_free(VesperCatalog* cat) {
@@ -438,7 +488,7 @@ void vesper_catalog_free(VesperCatalog* cat) {
     }
 }
 
-int vesper_scan_sd(VesperCatalog* out, const char* sw1_host_tid, const char* sw2_host_tid) {
+int vesper_scan_sd(VesperCatalog* out, const char* sw1_host_tid, const char* sw2_host_tid, const char* s2e_host_tid) {
     vesper_catalog_free(out);
     memset(out, 0, sizeof(*out));
     char contents_dir[VESPER_MAX_PATH];
@@ -463,6 +513,8 @@ int vesper_scan_sd(VesperCatalog* out, const char* sw1_host_tid, const char* sw2
             host->title_id_str[16] = '\0';
             host->title_id = strtoull(host->title_id_str, NULL, 16);
             host->is_switch1 = (host->title_id_str[0] == '0' && host->title_id_str[1] == '1');
+            host->is_s2e = (!host->is_switch1 && s2e_host_tid && s2e_host_tid[0] &&
+                            strcasecmp(host->title_id_str, s2e_host_tid) == 0);
 
             /* Scan games/<profile>/ folders */
             char games_mount[VESPER_MAX_PATH], games_rel[VESPER_MAX_PATH];
@@ -513,10 +565,16 @@ int vesper_scan_sd(VesperCatalog* out, const char* sw1_host_tid, const char* sw2
         closedir(cd);
     }
 
-    /* Also scan universal drop-in folders bound to the user's selected Console Hosts */
-    scan_universal_folder(out, "sw1", sw1_host_tid);
-    scan_universal_folder(out, "sw2", sw2_host_tid);
+    /* Also scan universal drop-in folders into dedicated SW2, S2E, and SW1 sections */
+    scan_universal_folder(out, "sw1", sw1_host_tid, sw2_host_tid, s2e_host_tid, true,  false);
+    scan_universal_folder(out, "sw2", sw1_host_tid, sw2_host_tid, s2e_host_tid, false, false);
+    scan_universal_folder(out, "s2e", sw1_host_tid, sw2_host_tid, s2e_host_tid, false, true);
 
+    for (size_t hi = 0; hi < out->host_count; hi++) {
+        if (out->hosts[hi].profile_count > 1) {
+            qsort(out->hosts[hi].profiles, out->hosts[hi].profile_count, sizeof(VesperProfile), cmp_profiles);
+        }
+    }
     if (out->host_count > 1) {
         qsort(out->hosts, out->host_count, sizeof(VesperHost), cmp_hosts);
     }

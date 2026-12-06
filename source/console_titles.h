@@ -11,7 +11,8 @@
 typedef enum {
     HOST_FILTER_ALL = 0,
     HOST_FILTER_SW1 = 1,
-    HOST_FILTER_SW2 = 2
+    HOST_FILTER_SW2 = 2,
+    HOST_FILTER_S2E = 3
 } HostFilterMode;
 
 typedef struct {
@@ -20,10 +21,13 @@ typedef struct {
 } VesperCompatResult;
 
 typedef struct {
-    uint64_t title_id;
+    uint64_t title_id;    /* LayeredFS / Host Program ID (0400... for SW2 & S2E, 0100... for SW1) */
+    uint64_t app_tid;     /* Registered NS Application ID (0100... for S2E launch & save ownership) */
     char title_id_str[17];
     char name[96];
     bool is_switch1;
+    bool is_s2e;          /* true on 0400... Switch 2 Edition upgrade paired with an installed 0100... base */
+    bool is_s2e_sw1_shadow; /* true on 0100... base whose 0400... S2E upgrade takes over launch */
     bool has_sd_folder;
     int8_t logo_handling; /* -1=unknown, 0=Auto Logo, 1=Manual Logo (auto-patched by KaiVesper-Prep) */
     uint32_t save_mb;
@@ -48,6 +52,10 @@ typedef struct {
     uint64_t selected_sw2_tid;
     char selected_sw2_str[17];
     char selected_sw2_name[96];
+
+    uint64_t selected_s2e_tid;
+    char selected_s2e_str[17];
+    char selected_s2e_name[96];
 } VesperConsoleCatalog;
 
 /* Scans installed Switch 1 & Switch 2 applications via ns:am and loads saved Host preferences. */
@@ -67,8 +75,13 @@ const char* vesper_console_lookup_name(const VesperConsoleCatalog* cat, const ch
 /* Looks up full console title struct by 16-hex Title ID (returns NULL if not found). */
 const VesperConsoleTitle* vesper_console_find(const VesperConsoleCatalog* cat, const char* title_id_str);
 
+/* Resolves the registered NS Application ID (for applet launch & save mount) from a Host/LFS Title ID.
+ * For Switch 2 Editions (0400...), returns the underlying 0100... Application ID; otherwise returns host_tid. */
+uint64_t vesper_console_app_tid(const VesperConsoleCatalog* cat, uint64_t host_tid);
+
 /* Evaluates compatibility between a game profile and a Host title (2=Green, 1=Amber, 0=Red). */
-VesperCompatResult vesper_eval_host_compat(const VesperProfile* p, const VesperConsoleTitle* host, bool is_switch1);
+VesperCompatResult vesper_eval_host_compat(const VesperProfile* p, const VesperConsoleTitle* host,
+                                           bool is_switch1, bool standin_on, bool sd_saves_on);
 
 /* Returns filtered indices matching HostFilterMode into out_indices (up to max_out). */
 size_t vesper_console_filter(const VesperConsoleCatalog* cat, HostFilterMode mode,

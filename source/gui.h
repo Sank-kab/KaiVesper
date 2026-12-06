@@ -10,7 +10,7 @@
 
 #define GUI_WIDTH  1280
 #define GUI_HEIGHT 720
-#define VESPER_VERSION_STR "0.5.1-beta"
+#define VESPER_VERSION_STR "0.6.0-beta"
 
 typedef struct {
     bool open;
@@ -60,5 +60,6 @@ void vesper_gui_render(KaiVesperTab active_tab,
 
 /* Touch hit-tests: return tab index (0..3) or -1; card/row index or -1. */
 int vesper_gui_hit_test_tab(int tx, int ty);
+int vesper_gui_hit_test_section(const VesperCatalog* cat, int tx, int ty);
 int vesper_gui_hit_test_card(const VesperCatalog* cat, size_t host_idx, size_t prof_idx, int tx, int ty);
 int vesper_gui_hit_test_host_row(size_t filtered_count, size_t ct_idx, int tx, int ty);

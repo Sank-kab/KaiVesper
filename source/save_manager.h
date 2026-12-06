@@ -48,3 +48,10 @@ bool vesper_save_has_initial_backup(const VesperSaveCtx* ctx, const char* host_t
  * (and updates _stock + .active_save). Works even when Auto Save-Swap is OFF. */
 bool vesper_save_restore_initial_backup(VesperSaveCtx* ctx, uint64_t host_tid, const char* host_tid_str,
                                         char* err_buf, size_t err_len);
+
+/* Auto-migrates legacy Save-Swap backups (sdmc:/vesper/saves/<HOST>/<UID_LO_HI>/<profile>/)
+ * into the Stand-in SD Direct Saves layout (sdmc:/vesper/sd_saves/<slug>/<UID_HI_LO>/) for
+ * every console user whose SD Direct Save folder is still empty. Never overwrites existing
+ * SD Direct Saves and keeps legacy backups intact. Returns number of files migrated. */
+size_t vesper_save_migrate_to_sd_direct(const VesperSaveCtx* ctx, const char* host_tid_str,
+                                        const char* profile_name);

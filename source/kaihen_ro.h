@@ -34,7 +34,8 @@ typedef struct {
     bool has_meta_merge;    /* true when KaiVesper MetaMerge patch is active in status.txt */
     bool has_direct_romfs;  /* true when KaiVesper DirectRomfs patch is active in status.txt */
     VesperKaihenIni ini;    /* sdmc:/kaihen/config/kaihen.ini settings */
-    size_t sys_sel;         /* Selected action row in Saves & System tab (0..5) */
+    VesperOptions opts;     /* sdmc:/vesper/options.cfg (Stand-in & SD Direct Saves) */
+    size_t sys_sel;         /* Selected action row in Saves & System tab (0..7) */
     Service hen;
     Service dmnt;
     Handle fs_proc;

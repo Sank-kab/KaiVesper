@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "save_manager.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <stdarg.h>
@@ -502,4 +503,102 @@ bool vesper_save_restore_initial_backup(VesperSaveCtx* ctx, uint64_t host_tid, c
     slog(logf, "[OK] Restored %zu file(s) from _stock_initial_backup -> save:/", restored);
     if (logf) fclose(logf);
     return true;
+}
+
+static void sanitize_sd_save_slug(const char* src, char* dst, size_t dst_len) {
+    size_t out = 0;
+    if (src) {
+        for (const unsigned char* p = (const unsigned char*)src; *p && out + 1 < dst_len; p++) {
+            if (isalnum(*p) || *p == '_' || *p == '-' || *p == '.') {
+                dst[out++] = (char)*p;
+            } else if (*p == ' ' && out > 0 && dst[out - 1] != '_') {
+                dst[out++] = '_';
+            }
+        }
+    }
+    if (out == 0 && dst_len > 5) {
+        snprintf(dst, dst_len, "game");
+    } else {
+        dst[out] = '\0';
+    }
+}
+
+static bool find_legacy_profile_save(const char* host_tid_str, const char* old_uid_hex,
+                                     const char* profile_name, char* out_dir, size_t out_len) {
+    /* 1) Check current Host first */
+    if (host_tid_str && host_tid_str[0]) {
+        char cand[384];
+        snprintf(cand, sizeof(cand), "%s/%s/%s/%s", SD_SAVES_ROOT, host_tid_str, old_uid_hex, profile_name);
+        size_t files = 0;
+        if (dir_exists(cand) && count_tree(cand, &files, NULL) == 0 && files > 0) {
+            snprintf(out_dir, out_len, "%s", cand);
+            return true;
+        }
+    }
+    /* 2) Fallback: scan any other Host folder inside sdmc:/vesper/saves/ */
+    DIR* d = opendir(SD_SAVES_ROOT);
+    if (!d) return false;
+    struct dirent* ent;
+    bool found = false;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        if (host_tid_str && strcmp(ent->d_name, host_tid_str) == 0) continue;
+        char cand[384];
+        snprintf(cand, sizeof(cand), "%s/%s/%s/%s", SD_SAVES_ROOT, ent->d_name, old_uid_hex, profile_name);
+        size_t files = 0;
+        if (dir_exists(cand) && count_tree(cand, &files, NULL) == 0 && files > 0) {
+            snprintf(out_dir, out_len, "%s", cand);
+            found = true;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+size_t vesper_save_migrate_to_sd_direct(const VesperSaveCtx* ctx, const char* host_tid_str,
+                                        const char* profile_name) {
+    if (!ctx || ctx->user_count == 0 || !profile_name || !profile_name[0]) return 0;
+
+    char slug[80];
+    sanitize_sd_save_slug(profile_name, slug, sizeof(slug));
+
+    size_t total_migrated = 0;
+    FILE* logf = NULL;
+
+    for (size_t i = 0; i < ctx->user_count; i++) {
+        const VesperUser* u = &ctx->users[i];
+        /* Stand-in formats UID as hi then lo (uid[1], uid[0]), whereas save_manager uses uid[0], uid[1] */
+        char new_uid_hex[33];
+        snprintf(new_uid_hex, sizeof(new_uid_hex), "%016llx%016llx",
+                 (unsigned long long)u->uid.uid[1], (unsigned long long)u->uid.uid[0]);
+
+        char dst_dir[384];
+        snprintf(dst_dir, sizeof(dst_dir), "sdmc:/vesper/sd_saves/%s/%s", slug, new_uid_hex);
+
+        /* Never overwrite an already-populated SD Direct Save folder! */
+        size_t dst_files = 0;
+        if (dir_exists(dst_dir) && count_tree(dst_dir, &dst_files, NULL) == 0 && dst_files > 0) {
+            continue;
+        }
+
+        char src_dir[384];
+        if (!find_legacy_profile_save(host_tid_str, u->uid_hex, profile_name, src_dir, sizeof(src_dir))) {
+            continue;
+        }
+
+        if (!logf) {
+            logf = fopen("sdmc:/vesper-save.log", "a");
+            slog(logf, "=== Auto-Migrate Legacy Save -> SD Direct Saves (%s) ===", profile_name);
+        }
+        slog(logf, "Copying '%s' -> '%s' (user '%s')", src_dir, dst_dir, u->nickname);
+        size_t copied = 0;
+        if (copy_tree(src_dir, dst_dir, &copied, logf) == 0 && copied > 0) {
+            total_migrated += copied;
+            slog(logf, "[OK] Migrated %zu file(s) for '%s'", copied, u->nickname);
+        }
+    }
+
+    if (logf) fclose(logf);
+    return total_migrated;
 }

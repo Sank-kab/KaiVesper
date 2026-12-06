@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Native kaiHEN 20261128+ Built-in LayeredFS Backend (Zero-Copy Atomic Rename Hot-Swap) */
 #include "kaihen_lfs.h"
+#include "standin_data.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -16,6 +17,29 @@
 #define KAIHEN_CONTENTS     "sdmc:/kaihen/contents"
 #define KAIHEN_PATCHES_ROOT "sdmc:/kaihen/exefs_patches"
 #define VESPER_CFG_DIR      "sdmc:/vesper"
+#define VESPER_OPT_PATH     "sdmc:/vesper/options.cfg"
+#define VESPER_STANDIN_OVR  "sdmc:/vesper/standin.nso"
+#define VESPER_SD_SAVES_REL "/vesper/sd_saves"
+#define VESPER_SD_SAVES_MNT "sdmc:/vesper/sd_saves"
+
+/* Binary patchable structs inside embedded standin NSO (.data segment, uncompressed) */
+typedef struct {
+    char magic[16];     /* "NX2STANDIN-SAV1" */
+    char dir[0x200];    /* SD path starting with '/' (no sdmc: prefix) */
+    uint64_t title;     /* Running Host application ID (or 0) */
+} StandinSaveBlob;
+
+#define STANDIN_AOC_MAX 8
+typedef struct {
+    char magic[16];     /* "NX2STANDIN-AOC1" */
+    uint32_t active;
+    uint32_t count;
+    struct {
+        uint32_t index;
+        char path[128];
+    } entries[STANDIN_AOC_MAX];
+    char p0_romfs[128];
+} StandinAocBlob;
 
 static bool path_exists(const char* p) {
     struct stat st;
@@ -145,13 +169,216 @@ static bool read_cfg(const char* cfg_file, char* out_src, size_t src_len, char* 
 }
 
 static bool has_any_staged_payload(const char* content_dir) {
-    static const char* ITEMS[] = {"exefs", "exefs.nsp", "romfs.bin", "romfs"};
+    static const char* ITEMS[] = {"exefs", "exefs.nsp", "romfs.bin", "romfs", "romfs_p0.bin"};
     for (size_t i = 0; i < sizeof(ITEMS) / sizeof(ITEMS[0]); i++) {
         char p[340];
         snprintf(p, sizeof(p), "%s/%s", content_dir, ITEMS[i]);
         if (path_exists(p)) return true;
     }
     return false;
+}
+
+static bool ends_with_ci_local(const char* s, const char* suf) {
+    size_t sl = strlen(s), fl = strlen(suf);
+    if (fl > sl) return false;
+    for (size_t i = 0; i < fl; i++) {
+        if (tolower((unsigned char)s[sl - fl + i]) != tolower((unsigned char)suf[i])) return false;
+    }
+    return true;
+}
+
+static bool exefs_is_64bit_eligible(const char* exefs_dir, bool is_switch1) {
+    char main_p[340];
+    snprintf(main_p, sizeof(main_p), "%s/main", exefs_dir);
+    if (!path_exists(main_p)) return false;
+
+    /* Switch 2 (04...) games are always 64-bit; only guard Switch 1 (01...) against 32-bit ARM32.
+     * Note: synthetic meta.bin files have MainThreadPriority (0x0E) == 0, whereas real NPDMs never do. */
+    if (is_switch1) {
+        char meta_p[340];
+        snprintf(meta_p, sizeof(meta_p), "%s/meta.bin", exefs_dir);
+        FILE* mf = fopen(meta_p, "rb");
+        if (mf) {
+            uint8_t hdr[16] = {0};
+            size_t got = fread(hdr, 1, sizeof(hdr), mf);
+            fclose(mf);
+            if (got >= 16 && memcmp(hdr, "META", 4) == 0 && (hdr[0x0C] & 1) == 0 && hdr[0x0E] != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool vesper_profile_can_use_standin(const VesperProfile* prof, bool is_switch1) {
+    if (!prof || !prof->has_exefs_dir) return false;
+    char base[VESPER_MAX_PATH];
+    if (prof->kaihen_lfs_active && prof->kaihen_lfs_host_tid[0]) {
+        snprintf(base, sizeof(base), "%s/%s/exefs", KAIHEN_CONTENTS, prof->kaihen_lfs_host_tid);
+    } else {
+        snprintf(base, sizeof(base), "%s/exefs", prof->dir_mount);
+    }
+    return exefs_is_64bit_eligible(base, is_switch1);
+}
+
+static uint8_t* find_blob_magic(uint8_t* buf, size_t len, const char* magic, size_t mlen) {
+    if (!buf || len < mlen) return NULL;
+    for (size_t i = 0; i + mlen <= len; i++) {
+        if (buf[i] == (uint8_t)magic[0] && memcmp(buf + i, magic, mlen) == 0) {
+            return buf + i;
+        }
+    }
+    return NULL;
+}
+
+static void sanitize_save_slug(const char* src, char* dst, size_t dst_len) {
+    size_t out = 0;
+    if (src) {
+        for (const unsigned char* p = (const unsigned char*)src; *p && out + 1 < dst_len; p++) {
+            if (isalnum(*p) || *p == '_' || *p == '-' || *p == '.') {
+                dst[out++] = (char)*p;
+            } else if (*p == ' ' && out > 0 && dst[out - 1] != '_') {
+                dst[out++] = '_';
+            }
+        }
+    }
+    if (out == 0 && dst_len > 5) {
+        snprintf(dst, dst_len, "game");
+    } else {
+        dst[out] = '\0';
+    }
+}
+
+/* Injects the embedded Service Stand-in NSO (+ optional SD Direct Saves + AOC/S2E) into the
+ * first free subsdk0..subsdk9 slot. Writes the chosen slot name into `out_slot` (e.g. "subsdk2"). */
+static bool inject_standin_module(const char* fid, uint64_t host_tid,
+                                  const char* content_dir, const char* exefs_dir,
+                                  const VesperProfile* prof, const VesperStandinOpts* opts,
+                                  char out_slot[16]) {
+    out_slot[0] = '\0';
+    bool is_sw1 = ((host_tid >> 56) == 0x01ULL);
+    if (!opts || !opts->enable_standin) return false;
+    if (!exefs_is_64bit_eligible(exefs_dir, is_sw1)) return false;
+
+    /* Find first free contiguous subsdk0..subsdk9 slot */
+    int free_idx = -1;
+    for (int k = 0; k < 10; k++) {
+        char mod_p[340];
+        snprintf(mod_p, sizeof(mod_p), "%s/subsdk%d", exefs_dir, k);
+        if (!path_exists(mod_p)) {
+            free_idx = k;
+            break;
+        }
+    }
+    if (free_idx < 0) return false;
+
+    /* Remove any stale .stub for the chosen slot */
+    char stub_p[340];
+    snprintf(stub_p, sizeof(stub_p), "%s/subsdk%d.stub", exefs_dir, free_idx);
+    unlink(stub_p);
+
+    /* Load standin NSO (prefer optional sdmc:/vesper/standin.nso override, else embedded binary) */
+    uint8_t* buf = NULL;
+    size_t sz = 0;
+    FILE* ovr = fopen(VESPER_STANDIN_OVR, "rb");
+    if (ovr) {
+        fseek(ovr, 0, SEEK_END);
+        long flen = ftell(ovr);
+        fseek(ovr, 0, SEEK_SET);
+        if (flen >= 0x200 && flen <= 512 * 1024) {
+            buf = (uint8_t*)malloc((size_t)flen);
+            if (buf && fread(buf, 1, (size_t)flen, ovr) == (size_t)flen && memcmp(buf, "NSO0", 4) == 0) {
+                sz = (size_t)flen;
+            } else {
+                free(buf);
+                buf = NULL;
+            }
+        }
+        fclose(ovr);
+    }
+    if (!buf) {
+        sz = VESPER_STANDIN_NSO_SIZE;
+        buf = (uint8_t*)malloc(sz);
+        if (!buf) return false;
+        memcpy(buf, VESPER_STANDIN_NSO, sz);
+    }
+
+    /* Patch NX2STANDIN-SAV1 when SD Direct Saves is enabled */
+    if (opts->enable_sd_saves) {
+        uint8_t* sav_p = find_blob_magic(buf, sz, "NX2STANDIN-SAV1", 16);
+        if (sav_p && (size_t)(sav_p - buf) + sizeof(StandinSaveBlob) <= sz) {
+            StandinSaveBlob blob;
+            memcpy(&blob, sav_p, sizeof(blob));
+            char slug[80];
+            sanitize_save_slug(prof ? prof->name : "game", slug, sizeof(slug));
+            memset(blob.dir, 0, sizeof(blob.dir));
+            snprintf(blob.dir, sizeof(blob.dir), "%s/%s", VESPER_SD_SAVES_REL, slug);
+            /* 0 matches own saves regardless of whether the Host is native 0400..., SW1 0100..., or S2E (0100->0400) */
+            blob.title = 0;
+            memcpy(sav_p, &blob, sizeof(blob));
+
+            /* Pre-create save folder on microSD so it is immediately ready */
+            char mnt_save[320];
+            snprintf(mnt_save, sizeof(mnt_save), "%s/%s", VESPER_SD_SAVES_MNT, slug);
+            mkdir_p(mnt_save);
+        }
+    }
+
+    /* Patch NX2STANDIN-AOC1 when any aoc_*.romfs.bin or romfs_p0.bin is present */
+    if (opts->enable_aoc) {
+        uint8_t* aoc_p = find_blob_magic(buf, sz, "NX2STANDIN-AOC1", 16);
+        if (aoc_p && (size_t)(aoc_p - buf) + sizeof(StandinAocBlob) <= sz) {
+            StandinAocBlob blob;
+            memcpy(&blob, aoc_p, sizeof(blob));
+            blob.active = 0;
+            blob.count = 0;
+            memset(blob.entries, 0, sizeof(blob.entries));
+            memset(blob.p0_romfs, 0, sizeof(blob.p0_romfs));
+
+            DIR* d = opendir(content_dir);
+            if (d) {
+                struct dirent* ent;
+                while ((ent = readdir(d)) != NULL) {
+                    if (ent->d_name[0] == '.') continue;
+                    if (strcasecmp(ent->d_name, "romfs_p0.bin") == 0) {
+                        snprintf(blob.p0_romfs, sizeof(blob.p0_romfs),
+                                 "/kaihen/contents/%s/%s", fid, ent->d_name);
+                    } else if (strncmp(ent->d_name, "aoc_", 4) == 0 &&
+                               ends_with_ci_local(ent->d_name, ".romfs.bin") &&
+                               blob.count < STANDIN_AOC_MAX) {
+                        uint32_t idx = (uint32_t)strtoul(ent->d_name + 4, NULL, 16);
+                        if (idx > 0 && idx <= 0xFFF) {
+                            blob.entries[blob.count].index = idx;
+                            snprintf(blob.entries[blob.count].path, sizeof(blob.entries[blob.count].path),
+                                     "/kaihen/contents/%s/%s", fid, ent->d_name);
+                            blob.count++;
+                        }
+                    }
+                }
+                closedir(d);
+            }
+            if (blob.count > 0 || blob.p0_romfs[0] != '\0') {
+                blob.active = 1;
+                memcpy(aoc_p, &blob, sizeof(blob));
+            }
+        }
+    }
+
+    char dst_p[340];
+    snprintf(dst_p, sizeof(dst_p), "%s/subsdk%d", exefs_dir, free_idx);
+    FILE* out = fopen(dst_p, "wb");
+    bool ok = false;
+    if (out) {
+        ok = (fwrite(buf, 1, sz, out) == sz);
+        fclose(out);
+        if (!ok) unlink(dst_p);
+    }
+    free(buf);
+
+    if (ok) {
+        snprintf(out_slot, 16, "subsdk%d", free_idx);
+    }
+    return ok;
 }
 
 bool vesper_kaihen_lfs_find_staged(const char* src_mount_dir, char* out_staged_dir, size_t out_len, char out_host_tid[17]) {
@@ -274,7 +501,7 @@ static void remove_generated_stubs(const char* folder_id, const char* exefs_dir)
     }
 }
 
-static void create_missing_stubs(const char* folder_id, const char* exefs_dir) {
+static void create_missing_stubs(const char* folder_id, const char* exefs_dir, const char* injected_mod) {
     char main_p[320];
     snprintf(main_p, sizeof(main_p), "%s/main", exefs_dir);
     if (!path_exists(main_p)) return; /* Only stub Host subsdk* when replacing main */
@@ -287,6 +514,10 @@ static void create_missing_stubs(const char* folder_id, const char* exefs_dir) {
     char list_path[340];
     snprintf(list_path, sizeof(list_path), "%s/kaihen_lfs_%s.stubs", VESPER_CFG_DIR, folder_id);
     FILE* lf = fopen(list_path, "w");
+    if (lf && injected_mod && injected_mod[0]) {
+        /* Record injected Stand-in module so deactivate deletes it cleanly! */
+        fprintf(lf, "%s\n", injected_mod);
+    }
     for (size_t i = 0; i < sizeof(STD_MODS) / sizeof(STD_MODS[0]); i++) {
         char mod_p[320], stub_p[320];
         snprintf(mod_p, sizeof(mod_p), "%s/%s", exefs_dir, STD_MODS[i]);
@@ -302,20 +533,101 @@ static void create_missing_stubs(const char* folder_id, const char* exefs_dir) {
     if (lf) fclose(lf);
 }
 
-static bool move_items(const char* src_dir, const char* dst_dir, char* err_buf, size_t err_len) {
-    static const char* ITEMS[] = {"exefs", "exefs.nsp", "romfs.bin", "romfs"};
+static bool move_path_safe(const char* src, const char* dst, bool overwrite_ok, char* err_buf, size_t err_len) {
+    if (!path_exists(src)) return true;
+    if (!path_exists(dst)) {
+        if (rename(src, dst) == 0) return true;
+        if (err_buf && err_len) snprintf(err_buf, err_len, "rename failed: %s", strerror(errno));
+        return false;
+    }
+
+    /* Destination already exists: merge directories cleanly or overwrite when restoring */
+    bool src_is_dir = dir_exists(src);
+    bool dst_is_dir = dir_exists(dst);
+    if (src_is_dir && dst_is_dir) {
+        /* Try quick rmdir if dst is empty (e.g. leftover from interrupted run) */
+        if (rmdir(dst) == 0 && rename(src, dst) == 0) return true;
+
+        DIR* d = opendir(src);
+        if (!d) {
+            if (err_buf && err_len) snprintf(err_buf, err_len, "opendir(%s) failed", src);
+            return false;
+        }
+        struct dirent* ent;
+        bool ok = true;
+        while ((ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            char cs[384], cd[384];
+            snprintf(cs, sizeof(cs), "%s/%s", src, ent->d_name);
+            snprintf(cd, sizeof(cd), "%s/%s", dst, ent->d_name);
+            if (overwrite_ok && ends_with_ci_local(ent->d_name, ".stub")) {
+                unlink(cs);
+                continue;
+            }
+            if (path_exists(cd)) {
+                if (dir_exists(cs) && dir_exists(cd)) {
+                    if (!move_path_safe(cs, cd, overwrite_ok, err_buf, err_len)) { ok = false; break; }
+                    continue;
+                }
+                if (overwrite_ok) {
+                    rm_rf_small(cd);
+                } else {
+                    if (err_buf && err_len) snprintf(err_buf, err_len, "Target already exists: %s", cd);
+                    ok = false;
+                    break;
+                }
+            }
+            if (rename(cs, cd) != 0) {
+                if (err_buf && err_len) snprintf(err_buf, err_len, "rename(%s) failed: %s", ent->d_name, strerror(errno));
+                ok = false;
+                break;
+            }
+        }
+        closedir(d);
+        if (ok) rmdir(src);
+        return ok;
+    }
+
+    if (overwrite_ok) {
+        rm_rf_small(dst);
+        if (rename(src, dst) == 0) return true;
+        if (err_buf && err_len) snprintf(err_buf, err_len, "rename failed: %s", strerror(errno));
+        return false;
+    }
+    if (err_buf && err_len) snprintf(err_buf, err_len, "Target already exists: %s", dst);
+    return false;
+}
+
+static bool move_items(const char* src_dir, const char* dst_dir, bool overwrite_ok, char* err_buf, size_t err_len) {
+    static const char* ITEMS[] = {"exefs", "exefs.nsp", "romfs.bin", "romfs", "romfs_p0.bin"};
     for (size_t i = 0; i < sizeof(ITEMS) / sizeof(ITEMS[0]); i++) {
-        char s[320], d[320];
+        char s[340], d[340];
         snprintf(s, sizeof(s), "%s/%s", src_dir, ITEMS[i]);
         snprintf(d, sizeof(d), "%s/%s", dst_dir, ITEMS[i]);
         if (!path_exists(s)) continue;
-        if (path_exists(d)) {
-            if (err_buf && err_len) snprintf(err_buf, err_len, "Target already exists: %s", d);
+        if (!move_path_safe(s, d, overwrite_ok, err_buf, err_len)) {
             return false;
         }
-        if (rename(s, d) != 0) {
-            if (err_buf && err_len) snprintf(err_buf, err_len, "rename(%s) failed: %s", ITEMS[i], strerror(errno));
-            return false;
+    }
+    /* Also move any bundled aoc_*.romfs.bin Upgrade Pack / DLC images */
+    DIR* dir = opendir(src_dir);
+    if (dir) {
+        char aoc_names[16][64];
+        size_t aoc_n = 0;
+        struct dirent* ent;
+        while ((ent = readdir(dir)) != NULL && aoc_n < 16) {
+            if (strncmp(ent->d_name, "aoc_", 4) == 0 && ends_with_ci_local(ent->d_name, ".romfs.bin")) {
+                snprintf(aoc_names[aoc_n++], 64, "%s", ent->d_name);
+            }
+        }
+        closedir(dir);
+        for (size_t i = 0; i < aoc_n; i++) {
+            char s[340], d[340];
+            snprintf(s, sizeof(s), "%s/%s", src_dir, aoc_names[i]);
+            snprintf(d, sizeof(d), "%s/%s", dst_dir, aoc_names[i]);
+            if (!move_path_safe(s, d, overwrite_ok, err_buf, err_len)) {
+                return false;
+            }
         }
     }
     return true;
@@ -340,7 +652,7 @@ bool vesper_kaihen_lfs_deactivate(uint64_t host_tid, char* err_buf, size_t err_l
     remove_generated_stubs(fid, exefs_dir);
 
     mkdir_p(src_dir);
-    if (!move_items(content_dir, src_dir, err_buf, err_len)) {
+    if (!move_items(content_dir, src_dir, true, err_buf, err_len)) {
         return false;
     }
     unlink(cfg);
@@ -373,8 +685,11 @@ bool vesper_kaihen_lfs_deactivate_gen(bool is_switch1, char* err_buf, size_t err
 }
 
 bool vesper_kaihen_lfs_activate(uint64_t host_tid, const VesperProfile* prof,
-                                bool* out_was_swap, char* err_buf, size_t err_len) {
+                                const VesperStandinOpts* standin_opts,
+                                bool* out_was_swap, bool* out_standin_injected,
+                                char* err_buf, size_t err_len) {
     if (out_was_swap) *out_was_swap = false;
+    if (out_standin_injected) *out_standin_injected = false;
     if (!prof || host_tid == 0) {
         if (err_buf && err_len) snprintf(err_buf, err_len, "Invalid host or profile.");
         return false;
@@ -386,8 +701,19 @@ bool vesper_kaihen_lfs_activate(uint64_t host_tid, const VesperProfile* prof,
     char cfg[320], prev_src[VESPER_MAX_PATH] = {0};
     cfg_path_for(fid, cfg, sizeof(cfg));
 
+    char content_dir[320], exefs_dir[340];
+    snprintf(content_dir, sizeof(content_dir), "%s/%s", KAIHEN_CONTENTS, fid);
+    snprintf(exefs_dir, sizeof(exefs_dir), "%s/exefs", content_dir);
+
     if (read_cfg(cfg, prev_src, sizeof(prev_src), NULL, 0) && strcmp(prev_src, prof->dir_mount) == 0) {
-        /* Already staged on this exact Host — just resync IPS patches in case user toggled one */
+        /* Already staged on this exact Host — resync IPS patches + Stand-in module in place */
+        if (dir_exists(exefs_dir)) {
+            remove_generated_stubs(fid, exefs_dir);
+            char slot[16] = {0};
+            bool inj = inject_standin_module(fid, host_tid, content_dir, exefs_dir, prof, standin_opts, slot);
+            if (out_standin_injected) *out_standin_injected = inj;
+            create_missing_stubs(fid, exefs_dir, slot);
+        }
         sync_vesper_kaihen_patches(fid, prof);
         if (out_was_swap) *out_was_swap = true;
         return true;
@@ -401,17 +727,17 @@ bool vesper_kaihen_lfs_activate(uint64_t host_tid, const VesperProfile* prof,
         if (out_was_swap) *out_was_swap = true;
     }
 
-    char content_dir[320], exefs_dir[340];
-    snprintf(content_dir, sizeof(content_dir), "%s/%s", KAIHEN_CONTENTS, fid);
-    snprintf(exefs_dir, sizeof(exefs_dir), "%s/exefs", content_dir);
     mkdir_p(content_dir);
     mkdir_p(VESPER_CFG_DIR);
 
-    if (!move_items(prof->dir_mount, content_dir, err_buf, err_len)) {
+    if (!move_items(prof->dir_mount, content_dir, false, err_buf, err_len)) {
         return false;
     }
     if (dir_exists(exefs_dir)) {
-        create_missing_stubs(fid, exefs_dir);
+        char slot[16] = {0};
+        bool inj = inject_standin_module(fid, host_tid, content_dir, exefs_dir, prof, standin_opts, slot);
+        if (out_standin_injected) *out_standin_injected = inj;
+        create_missing_stubs(fid, exefs_dir, slot);
     }
 
     /* Official kaiHEN 20261201+ native full-RomFS replacement flag:
@@ -558,5 +884,41 @@ bool vesper_kaihen_ini_save(const VesperKaihenIni* cfg) {
         fprintf(out, "\n%s", extra);
     }
     fclose(out);
+    return true;
+}
+
+void vesper_options_load(VesperOptions* out) {
+    if (!out) return;
+    /* Experimental build defaults: Stand-in + SD Direct Saves ON */
+    out->standin_enabled = true;
+    out->sd_saves_enabled = true;
+    FILE* f = fopen(VESPER_OPT_PATH, "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        char* t = trim_ws(line);
+        char* eq = strchr(t, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char* k = trim_ws(t);
+        char* v = trim_ws(eq + 1);
+        if (strcmp(k, "standin") == 0) {
+            out->standin_enabled = (strcmp(v, "1") == 0 || str_contains_ci(v, "true"));
+        } else if (strcmp(k, "sd_saves") == 0) {
+            out->sd_saves_enabled = (strcmp(v, "1") == 0 || str_contains_ci(v, "true"));
+        }
+    }
+    fclose(f);
+}
+
+bool vesper_options_save(const VesperOptions* cfg) {
+    if (!cfg) return false;
+    mkdir_p(VESPER_CFG_DIR);
+    FILE* f = fopen(VESPER_OPT_PATH, "w");
+    if (!f) return false;
+    fprintf(f, "standin=%d\nsd_saves=%d\n",
+            cfg->standin_enabled ? 1 : 0,
+            cfg->sd_saves_enabled ? 1 : 0);
+    fclose(f);
     return true;
 }

@@ -212,7 +212,7 @@ static void batch_resolve_titles_v2(VesperConsoleCatalog* out, bool* resolved,
     size_t n = 0;
     for (size_t i = 0; i < out->count; i++) {
         if (!resolved[i]) {
-            tids[n] = out->titles[i].title_id;
+            tids[n] = out->titles[i].app_tid ? out->titles[i].app_tid : out->titles[i].title_id;
             idx_map[n] = i;
             n++;
         }
@@ -294,6 +294,12 @@ static void load_host_prefs(VesperConsoleCatalog* cat) {
             cat->selected_sw2_tid = strtoull(cat->selected_sw2_str, NULL, 16);
             const char* sep = strchr(line + 4, '|');
             if (sep && sep[1]) snprintf(cat->selected_sw2_name, sizeof(cat->selected_sw2_name), "%s", sep + 1);
+        } else if (strncmp(line, "s2e=", 4) == 0 && strlen(line + 4) >= 16) {
+            memcpy(cat->selected_s2e_str, line + 4, 16);
+            cat->selected_s2e_str[16] = '\0';
+            cat->selected_s2e_tid = strtoull(cat->selected_s2e_str, NULL, 16);
+            const char* sep = strchr(line + 4, '|');
+            if (sep && sep[1]) snprintf(cat->selected_s2e_name, sizeof(cat->selected_s2e_name), "%s", sep + 1);
         }
     }
     fclose(f);
@@ -311,6 +317,9 @@ static bool save_host_prefs(const VesperConsoleCatalog* cat, char* err_buf, size
     }
     if (cat->selected_sw2_str[0]) {
         fprintf(f, "sw2=%s|%s\n", cat->selected_sw2_str, cat->selected_sw2_name);
+    }
+    if (cat->selected_s2e_str[0]) {
+        fprintf(f, "s2e=%s|%s\n", cat->selected_s2e_str, cat->selected_s2e_name);
     }
     fclose(f);
     return true;
@@ -358,6 +367,7 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
             VesperConsoleTitle* t = &out->titles[out->count];
             memset(t, 0, sizeof(*t));
             t->title_id = tid;
+            t->app_tid = tid;
             t->is_switch1 = (plat == 0x01ULL);
             t->logo_handling = -1;
             snprintf(t->title_id_str, sizeof(t->title_id_str), "%016llx", (unsigned long long)tid);
@@ -374,6 +384,119 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
 
     if (logf) fprintf(logf, "Enumerated %zu SW1/SW2 application record(s)\n", out->count);
 
+    /* Detect Switch 2 Edition titles in two ways:
+     *  (A) Explicit 0100... + 0400... pair in nsListApplicationRecord sharing lower 56 bits.
+     *  (B) Single 0100... record whose installed NCM content metas (Application, Patch, or Upgrade Pack AOC)
+     *      carry a native Switch 2 platform (platform != 0), a Program with id_offset > 0, or a 0400... meta ID.
+     *      On Switch 2, launching these titles runs program 0400...001, so kaiHEN mounts /kaihen/contents/0400...000/
+     *      while NS launch & save ownership still use app_tid = 0100...000. */
+    for (size_t i = 0; i < out->count; i++) {
+        if (!out->titles[i].is_switch1) continue;
+        uint64_t base_low = out->titles[i].title_id & 0x00FFFFFFFFFFF000ULL;
+        for (size_t j = 0; j < out->count; j++) {
+            if (out->titles[j].is_switch1) continue;
+            if ((out->titles[j].title_id & 0x00FFFFFFFFFFF000ULL) == base_low) {
+                out->titles[j].is_s2e = true;
+                out->titles[j].app_tid = out->titles[i].title_id;
+                out->titles[i].is_s2e_sw1_shadow = true;
+                if (logf) {
+                    fprintf(logf, "  [S2E PAIR] SW1 %s -> SW2 Edition %s\n",
+                            out->titles[i].title_id_str, out->titles[j].title_id_str);
+                }
+                break;
+            }
+        }
+    }
+
+    bool ncm_ok = R_SUCCEEDED(ncmInitialize());
+    if (logf) fprintf(logf, "ncmInitialize: %s\n", ncm_ok ? "OK" : "unavailable");
+
+    if (ncm_ok) {
+        NsApplicationContentMetaStatus metas[32];
+        NcmContentInfo cinfos[32];
+        for (size_t i = 0; i < out->count; i++) {
+            VesperConsoleTitle* t = &out->titles[i];
+            if (!t->is_switch1 || t->is_s2e_sw1_shadow) continue;
+
+            s32 mcount = 0;
+            Result mrc = nsListApplicationContentMetaStatus(t->app_tid, 0, metas, 32, &mcount);
+            if (R_FAILED(mrc) || mcount <= 0) continue;
+
+            bool has_base_s2e = false;
+            bool has_patch_s2e = false;
+            bool has_aoc_s2e = false;
+            uint64_t s2e_prog = 0;
+            for (s32 m = 0; m < mcount; m++) {
+                if (metas[m].storageID == 0) continue;
+                u8 platform = 0;
+                bool has_prog1 = false;
+                bool is_meta04 = ((metas[m].application_id >> 56) == 0x04ULL);
+                if (is_meta04 && !s2e_prog) {
+                    s2e_prog = metas[m].application_id & ~0xFFFULL;
+                }
+                NcmContentMetaDatabase db;
+                memset(&db, 0, sizeof(db));
+                if (R_SUCCEEDED(ncmOpenContentMetaDatabase(&db, (NcmStorageId)metas[m].storageID))) {
+                    NcmContentMetaKey key;
+                    memset(&key, 0, sizeof(key));
+                    key.id = metas[m].application_id;
+                    key.version = metas[m].version;
+                    key.type = metas[m].meta_type;
+                    key.install_type = NcmContentInstallType_Full;
+
+                    if (R_FAILED(ncmContentMetaDatabaseGetPlatform(&db, &platform, &key))) platform = 0;
+                    if (key.type == NcmContentMetaType_Application || key.type == NcmContentMetaType_Patch) {
+                        s32 written = 0;
+                        if (R_SUCCEEDED(ncmContentMetaDatabaseListContentInfo(&db, &written, cinfos, 32, &key, 0))) {
+                            for (s32 c = 0; c < written; c++) {
+                                if (cinfos[c].content_type == NcmContentType_Program && cinfos[c].id_offset > 0) {
+                                    has_prog1 = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ncmContentMetaDatabaseClose(&db);
+                }
+
+                bool meta_is_s2e = is_meta04 || (platform != 0) || has_prog1;
+                if (logf && (meta_is_s2e || metas[m].meta_type == NcmContentMetaType_AddOnContent)) {
+                    fprintf(logf, "  [NCM META] app=%016llx meta=%016llx type=0x%x st=%u plat=%u p1=%d\n",
+                            (unsigned long long)t->app_tid, (unsigned long long)metas[m].application_id,
+                            metas[m].meta_type, metas[m].storageID, (unsigned)platform, has_prog1 ? 1 : 0);
+                }
+                if (metas[m].meta_type == NcmContentMetaType_Application && meta_is_s2e) {
+                    has_base_s2e = true;
+                } else if (metas[m].meta_type == NcmContentMetaType_Patch && meta_is_s2e) {
+                    has_patch_s2e = true;
+                } else if (metas[m].meta_type == NcmContentMetaType_AddOnContent &&
+                           (is_meta04 || platform != 0)) {
+                    has_aoc_s2e = true;
+                }
+            }
+
+            /* Universal SW2 patches (type=0x81, plat=1) ship to ALL SW2 consoles even without the Upgrade Pack!
+             * Only promote to S2E (0400...) when the base Application itself is S2E (cartridge) OR an actual
+             * S2E Upgrade Pack AddOnContent (type=0x82, plat!=0 / 0400...) is installed alongside it. */
+            if (has_base_s2e || (has_patch_s2e && has_aoc_s2e)) {
+                t->is_s2e = true;
+                t->is_switch1 = false;
+                t->title_id = s2e_prog ? s2e_prog : ((t->app_tid & 0x00FFFFFFFFFFF000ULL) | 0x0400000000000000ULL);
+                snprintf(t->title_id_str, sizeof(t->title_id_str), "%016llx", (unsigned long long)t->title_id);
+                char sd_dir[256];
+                snprintf(sd_dir, sizeof(sd_dir), "%s/contents/%s/games", SD_MOD_ROOT, t->title_id_str);
+                t->has_sd_folder = dir_exists_simple(sd_dir);
+                if (logf) fprintf(logf, "  [S2E CONFIRMED] %016llx -> %s (base=%d patch=%d aoc=%d)\n",
+                                  (unsigned long long)t->app_tid, t->title_id_str,
+                                  has_base_s2e ? 1 : 0, has_patch_s2e ? 1 : 0, has_aoc_s2e ? 1 : 0);
+            } else if (has_patch_s2e && logf) {
+                fprintf(logf, "  [S2E PATCH ONLY - NO UPGRADE PACK] %016llx stays SW1\n",
+                        (unsigned long long)t->app_tid);
+            }
+        }
+        ncmExit();
+    }
+
     bool resolved[VESPER_MAX_CONSOLE_TITLES];
     memset(resolved, 0, sizeof(resolved));
 
@@ -383,12 +506,56 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
 
     /* Pass 3: Per-title ControlData fallback (512 KiB buffer + raw DEFLATE decoder for TitlesDataFormat==1) */
     NsApplicationControlData* ctrl = (NsApplicationControlData*)calloc(1, CTRL_BUF_SIZE);
+    NsApplicationControlData* ctrl_s2e = (NsApplicationControlData*)calloc(1, CTRL_BUF_SIZE);
     NacpLanguageEntry* inflate_buf = (NacpLanguageEntry*)calloc(32, sizeof(NacpLanguageEntry));
 
     for (size_t i = 0; i < out->count; i++) {
         VesperConsoleTitle* t = &out->titles[i];
         u64 actual_sz = 0;
-        if (ctrl && fetch_control_data(t->title_id, ctrl, CTRL_BUF_SIZE, &actual_sz, resolved[i] ? NULL : logf)) {
+        u64 query_tid = t->app_tid ? t->app_tid : t->title_id;
+        bool got_ctrl = false;
+
+        /* Only use acd_idx=1 fallback when NCM was unavailable (universal patches include acd_idx=1 without Upgrade Pack!) */
+        if (!ncm_ok && t->is_switch1 && !t->is_s2e_sw1_shadow && ctrl && ctrl_s2e) {
+            u64 s2e_sz = 0;
+            u32 unk = 0;
+            Result r_s2e = nsGetApplicationControlData2(NsApplicationControlSource_Storage, query_tid,
+                                                        ctrl_s2e, CTRL_BUF_SIZE, 0, 1, &s2e_sz, &unk);
+            bool got_base = fetch_control_data(query_tid, ctrl, CTRL_BUF_SIZE, &actual_sz, resolved[i] ? NULL : logf);
+            if (R_SUCCEEDED(r_s2e) && s2e_sz >= sizeof(NacpStruct) &&
+                (!got_base || memcmp(&ctrl_s2e->nacp, &ctrl->nacp, sizeof(NacpStruct)) != 0)) {
+                t->is_s2e = true;
+                t->is_switch1 = false;
+                t->title_id = (t->app_tid & 0x00FFFFFFFFFFF000ULL) | 0x0400000000000000ULL;
+                snprintf(t->title_id_str, sizeof(t->title_id_str), "%016llx", (unsigned long long)t->title_id);
+                char sd_dir[256];
+                snprintf(sd_dir, sizeof(sd_dir), "%s/contents/%s/games", SD_MOD_ROOT, t->title_id_str);
+                t->has_sd_folder = dir_exists_simple(sd_dir);
+                memcpy(ctrl, ctrl_s2e, (size_t)(s2e_sz < CTRL_BUF_SIZE ? s2e_sz : CTRL_BUF_SIZE));
+                actual_sz = s2e_sz;
+                got_ctrl = true;
+                resolved[i] = false; /* Prefer the Switch 2 Edition NACP title! */
+                if (logf) fprintf(logf, "  [S2E ACD1] %016llx -> %s\n", (unsigned long long)t->app_tid, t->title_id_str);
+            } else {
+                got_ctrl = got_base;
+            }
+        } else if (t->is_s2e && ctrl) {
+            u64 s2e_sz = 0;
+            u32 unk = 0;
+            if (R_SUCCEEDED(nsGetApplicationControlData2(NsApplicationControlSource_Storage, query_tid,
+                                                         ctrl, CTRL_BUF_SIZE, 0, 1, &s2e_sz, &unk)) &&
+                s2e_sz >= sizeof(NacpStruct)) {
+                actual_sz = s2e_sz;
+                got_ctrl = true;
+                resolved[i] = false; /* Prefer the Switch 2 Edition NACP title! */
+            } else {
+                got_ctrl = fetch_control_data(query_tid, ctrl, CTRL_BUF_SIZE, &actual_sz, resolved[i] ? NULL : logf);
+            }
+        } else if (ctrl) {
+            got_ctrl = fetch_control_data(query_tid, ctrl, CTRL_BUF_SIZE, &actual_sz, resolved[i] ? NULL : logf);
+        }
+
+        if (got_ctrl) {
             t->logo_handling = (int8_t)ctrl->nacp.logo_handling;
             uint64_t save_bytes = ctrl->nacp.user_account_save_data_size;
             if (ctrl->nacp.user_account_save_data_size_max > save_bytes) {
@@ -431,7 +598,17 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
 
         if (t->is_switch1 && strcmp(out->selected_sw1_str, t->title_id_str) == 0) {
             snprintf(out->selected_sw1_name, sizeof(out->selected_sw1_name), "%s", t->name);
-        } else if (!t->is_switch1 && strcmp(out->selected_sw2_str, t->title_id_str) == 0) {
+        } else if (t->is_s2e && strcmp(out->selected_s2e_str, t->title_id_str) == 0) {
+            snprintf(out->selected_s2e_name, sizeof(out->selected_s2e_name), "%s", t->name);
+        } else if (t->is_s2e && out->selected_s2e_tid == 0 && strcmp(out->selected_sw2_str, t->title_id_str) == 0) {
+            /* Migrate an S2E title previously saved in sw2= into the dedicated s2e= slot */
+            out->selected_s2e_tid = t->title_id;
+            snprintf(out->selected_s2e_str, sizeof(out->selected_s2e_str), "%s", t->title_id_str);
+            snprintf(out->selected_s2e_name, sizeof(out->selected_s2e_name), "%s", t->name);
+            out->selected_sw2_tid = 0;
+            out->selected_sw2_str[0] = '\0';
+            out->selected_sw2_name[0] = '\0';
+        } else if (!t->is_switch1 && !t->is_s2e && strcmp(out->selected_sw2_str, t->title_id_str) == 0) {
             snprintf(out->selected_sw2_name, sizeof(out->selected_sw2_name), "%s", t->name);
         }
     }
@@ -444,6 +621,7 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
     }
 
     free(inflate_buf);
+    free(ctrl_s2e);
     free(ctrl);
     if (set_ok) setExit();
     nsExit();
@@ -490,6 +668,10 @@ bool vesper_console_select_host(VesperConsoleCatalog* cat, const VesperConsoleTi
         cat->selected_sw1_tid = title->title_id;
         snprintf(cat->selected_sw1_str, sizeof(cat->selected_sw1_str), "%s", title->title_id_str);
         snprintf(cat->selected_sw1_name, sizeof(cat->selected_sw1_name), "%s", title->name);
+    } else if (title->is_s2e) {
+        cat->selected_s2e_tid = title->title_id;
+        snprintf(cat->selected_s2e_str, sizeof(cat->selected_s2e_str), "%s", title->title_id_str);
+        snprintf(cat->selected_s2e_name, sizeof(cat->selected_s2e_name), "%s", title->name);
     } else {
         cat->selected_sw2_tid = title->title_id;
         snprintf(cat->selected_sw2_str, sizeof(cat->selected_sw2_str), "%s", title->title_id_str);
@@ -519,7 +701,18 @@ const VesperConsoleTitle* vesper_console_find(const VesperConsoleCatalog* cat, c
     return NULL;
 }
 
-VesperCompatResult vesper_eval_host_compat(const VesperProfile* p, const VesperConsoleTitle* host, bool is_switch1) {
+uint64_t vesper_console_app_tid(const VesperConsoleCatalog* cat, uint64_t host_tid) {
+    if (!cat || host_tid == 0) return host_tid;
+    for (size_t i = 0; i < cat->count; i++) {
+        if (cat->titles[i].title_id == host_tid && cat->titles[i].app_tid != 0) {
+            return cat->titles[i].app_tid;
+        }
+    }
+    return host_tid;
+}
+
+VesperCompatResult vesper_eval_host_compat(const VesperProfile* p, const VesperConsoleTitle* host,
+                                           bool is_switch1, bool standin_on, bool sd_saves_on) {
     VesperCompatResult res;
     res.level = 2;
     snprintf(res.reason, sizeof(res.reason), "Host Ready");
@@ -527,7 +720,7 @@ VesperCompatResult vesper_eval_host_compat(const VesperProfile* p, const VesperC
 
     if (!host) {
         res.level = 1;
-        snprintf(res.reason, sizeof(res.reason), "Select Host in Hosts tab");
+        snprintf(res.reason, sizeof(res.reason), p->is_s2e_game ? "Select S2E Host in Hosts tab" : "Select Host in Hosts tab");
         return res;
     }
 
@@ -538,12 +731,22 @@ VesperCompatResult vesper_eval_host_compat(const VesperProfile* p, const VesperC
                  is_switch1 ? "SW1" : "SW2", host->is_switch1 ? "SW1" : "SW2");
         return res;
     }
-    if (p->req_save_mb > 0 && host->save_mb == 0 && host->logo_handling >= 0) {
+    if (!is_switch1 && p->is_s2e_game && !host->is_s2e) {
+        res.level = 0;
+        snprintf(res.reason, sizeof(res.reason), "Needs S2E Host (Switch 2 Ed.)");
+        return res;
+    }
+    if (!is_switch1 && !p->is_s2e_game && host->is_s2e) {
+        res.level = 0;
+        snprintf(res.reason, sizeof(res.reason), "Needs native SW2 Host (not S2E)");
+        return res;
+    }
+    if (!sd_saves_on && p->req_save_mb > 0 && host->save_mb == 0 && host->logo_handling >= 0) {
         res.level = 0;
         snprintf(res.reason, sizeof(res.reason), "Host has no Save quota");
         return res;
     }
-    if (p->req_cache_mb > 0 && host->cache_mb == 0 && host->logo_handling >= 0) {
+    if (!sd_saves_on && p->req_cache_mb > 0 && host->cache_mb == 0 && host->logo_handling >= 0) {
         res.level = 0;
         snprintf(res.reason, sizeof(res.reason), "Needs Cache (%uMB)", (unsigned)p->req_cache_mb);
         return res;
@@ -560,30 +763,34 @@ VesperCompatResult vesper_eval_host_compat(const VesperProfile* p, const VesperC
         snprintf(res.reason, sizeof(res.reason), "No meta.bin: run Prep patch");
         return res;
     }
-    if (p->req_save_mb > 0 && host->save_mb > 0 && p->req_save_mb > host->save_mb) {
+    if (!sd_saves_on && p->req_save_mb > 0 && host->save_mb > 0 && p->req_save_mb > host->save_mb) {
         res.level = 1;
         snprintf(res.reason, sizeof(res.reason), "Save %uMB > Host %uMB",
                  (unsigned)p->req_save_mb, (unsigned)host->save_mb);
         return res;
     }
-    if (p->req_ldn && !host->has_local_comm && host->logo_handling >= 0) {
+    if (!standin_on && p->req_ldn && !host->has_local_comm && host->logo_handling >= 0) {
         res.level = 1;
         snprintf(res.reason, sizeof(res.reason), "SAC: ldn (no LocalComm)");
         return res;
     }
-    if (p->req_bcat_mb > 0 && host->bcat_mb == 0 && host->logo_handling >= 0) {
+    if (!standin_on && p->req_bcat_mb > 0 && host->bcat_mb == 0 && host->logo_handling >= 0) {
         res.level = 1;
         snprintf(res.reason, sizeof(res.reason), "SAC: bcat not in Host");
         return res;
     }
-    if (p->sac_special[0]) {
+    if (!standin_on && p->sac_special[0]) {
         res.level = 1;
         snprintf(res.reason, sizeof(res.reason), "SAC: %.44s", p->sac_special);
         return res;
     }
 
     /* Green! */
-    if (host->logo_handling == 0) {
+    if (standin_on && sd_saves_on) {
+        snprintf(res.reason, sizeof(res.reason), p->aoc_count > 0 ? "Stand-in + SD-Save + AOC" : "Stand-in + SD-Save");
+    } else if (standin_on) {
+        snprintf(res.reason, sizeof(res.reason), "Compatible (Stand-in)");
+    } else if (host->logo_handling == 0) {
         snprintf(res.reason, sizeof(res.reason), "Compatible (Auto Logo)");
     } else if (host->logo_handling == 1 && p->enabled_patch_count > 0) {
         snprintf(res.reason, sizeof(res.reason), "Compatible (Logo Patched)");
@@ -602,6 +809,7 @@ const char* vesper_console_lookup_name(const VesperConsoleCatalog* cat, const ch
     }
     if (strcmp(cat->selected_sw1_str, title_id_str) == 0 && cat->selected_sw1_name[0]) return cat->selected_sw1_name;
     if (strcmp(cat->selected_sw2_str, title_id_str) == 0 && cat->selected_sw2_name[0]) return cat->selected_sw2_name;
+    if (strcmp(cat->selected_s2e_str, title_id_str) == 0 && cat->selected_s2e_name[0]) return cat->selected_s2e_name;
     return NULL;
 }
 
@@ -610,8 +818,11 @@ size_t vesper_console_filter(const VesperConsoleCatalog* cat, HostFilterMode mod
     if (!cat || !out_indices || max_out == 0) return 0;
     size_t n = 0;
     for (size_t i = 0; i < cat->count && n < max_out; i++) {
+        /* Skip dead 0100... shadow when its 0400... Switch 2 Edition upgrade is installed */
+        if (cat->titles[i].is_s2e_sw1_shadow) continue;
         if (mode == HOST_FILTER_SW1 && !cat->titles[i].is_switch1) continue;
-        if (mode == HOST_FILTER_SW2 && cat->titles[i].is_switch1) continue;
+        if (mode == HOST_FILTER_SW2 && (cat->titles[i].is_switch1 || cat->titles[i].is_s2e)) continue;
+        if (mode == HOST_FILTER_S2E && !cat->titles[i].is_s2e) continue;
         out_indices[n++] = i;
     }
     return n;

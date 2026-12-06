@@ -324,6 +324,21 @@ int vesper_gui_hit_test_tab(int tx, int ty) {
     return -1;
 }
 
+int vesper_gui_hit_test_section(const VesperCatalog* cat, int tx, int ty) {
+    if (!cat || cat->host_count == 0) return -1;
+    int h = FONT_SM.line_h + 8;
+    if (ty < 30 || ty >= 34 + h + 4) return -1;
+    int px = LIST_X + 124;
+    for (size_t hi = 0; hi < cat->host_count; hi++) {
+        const VesperHost* sh = &cat->hosts[hi];
+        const char* lbl = sh->is_switch1 ? "SW1" : (sh->is_s2e ? "S2E" : "SW2");
+        int pw = text_width(&FONT_SM, lbl) + 28;
+        if (tx >= px && tx < px + pw) return (int)hi;
+        px += pw + 8;
+    }
+    return -1;
+}
+
 int vesper_gui_hit_test_card(const VesperCatalog* cat, size_t host_idx, size_t prof_idx, int tx, int ty) {
     if (!cat || cat->host_count == 0 || host_idx >= cat->host_count) return -1;
     if (tx < LIST_X || tx >= LIST_X + ROW_W) return -1;
@@ -352,6 +367,7 @@ int vesper_gui_hit_test_host_row(size_t filtered_count, size_t ct_idx, int tx, i
 }
 
 static void render_games_view(uint32_t* fb, uint32_t sp,
+                              const VesperKaihenCtx* kh,
                               const VesperResidentState* rs,
                               const VesperCatalog* cat,
                               const VesperConsoleCatalog* cc,
@@ -360,28 +376,46 @@ static void render_games_view(uint32_t* fb, uint32_t sp,
 
     if (cat && cat->host_count > 0 && host_idx < cat->host_count) {
         const VesperHost* h = &cat->hosts[host_idx];
-        const char* gen_lbl = h->is_switch1 ? "SW1" : "SW2";
-        draw_pill(fb, sp, &FONT_SM, LIST_X + 124, 34, gen_lbl,
-                  h->is_switch1 ? COL_PURPLE_BG : COL_CYAN_BG,
-                  h->is_switch1 ? COL_PURPLE : COL_CYAN,
-                  h->is_switch1 ? COL_PURPLE : COL_CYAN);
+        int px = LIST_X + 124;
+        for (size_t hi = 0; hi < cat->host_count; hi++) {
+            const VesperHost* sh = &cat->hosts[hi];
+            const char* lbl = sh->is_switch1 ? "SW1" : (sh->is_s2e ? "S2E" : "SW2");
+            bool cur_sec = (hi == host_idx);
+            uint32_t sbg = cur_sec ? (sh->is_switch1 ? COL_PURPLE_BG : (sh->is_s2e ? COL_GREEN_BG : COL_CYAN_BG)) : COL_CARD;
+            uint32_t sbr = cur_sec ? (sh->is_switch1 ? COL_PURPLE    : (sh->is_s2e ? COL_GREEN    : COL_CYAN))    : COL_BORDER;
+            uint32_t sfg = cur_sec ? sbr : COL_DIM;
+            int pw = draw_pill(fb, sp, &FONT_SM, px, 34, lbl, sbg, sbr, sfg);
+            px += pw + 8;
+        }
 
-        const char* hname = vesper_console_lookup_name(cc, h->title_id_str);
+        const char* hdr_tid = h->title_id_str;
+        if (cc) {
+            if (h->is_switch1 && cc->selected_sw1_str[0])      hdr_tid = cc->selected_sw1_str;
+            else if (h->is_s2e && cc->selected_s2e_str[0])     hdr_tid = cc->selected_s2e_str;
+            else if (!h->is_switch1 && !h->is_s2e && cc->selected_sw2_str[0]) hdr_tid = cc->selected_sw2_str;
+        }
+        const char* hname = (hdr_tid && hdr_tid[0]) ? vesper_console_lookup_name(cc, hdr_tid) : NULL;
+        const char* hprefix = h->is_s2e ? "S2E Host" : "Host";
         char meta[128];
         size_t pages = (h->profile_count + LIST_PAGE - 1) / LIST_PAGE;
         if (hname) {
-            snprintf(meta, sizeof(meta), "Host: %.28s  |  %zu game(s)  |  Pg %u/%u",
-                     hname, h->profile_count,
+            snprintf(meta, sizeof(meta), "%s: %.24s  |  %zu game(s)  |  Pg %u/%u",
+                     hprefix, hname, h->profile_count,
+                     (unsigned)(prof_idx / LIST_PAGE + 1), (unsigned)(pages ? pages : 1));
+        } else if (hdr_tid && hdr_tid[0]) {
+            snprintf(meta, sizeof(meta), "%s %s  |  %zu game(s)  |  Pg %u/%u",
+                     hprefix, hdr_tid, h->profile_count,
                      (unsigned)(prof_idx / LIST_PAGE + 1), (unsigned)(pages ? pages : 1));
         } else {
-            snprintf(meta, sizeof(meta), "Host %s  |  %zu game(s)  |  Pg %u/%u",
-                     h->title_id_str, h->profile_count,
+            snprintf(meta, sizeof(meta), "%s: Not set  |  %zu game(s)  |  Pg %u/%u",
+                     hprefix, h->profile_count,
                      (unsigned)(prof_idx / LIST_PAGE + 1), (unsigned)(pages ? pages : 1));
         }
         int mw = text_width(&FONT_SM, meta);
         int mx = LIST_X + ROW_W - mw;
-        if (mx < LIST_X + 200) mx = LIST_X + 200;
-        draw_text_trunc(fb, sp, &FONT_SM, mx, 40, meta, COL_MUTED, LIST_X + ROW_W - mx);
+        if (mx < px + 8) mx = px + 8;
+        draw_text_trunc(fb, sp, &FONT_SM, mx, 40, meta,
+                        (hdr_tid && hdr_tid[0]) ? COL_MUTED : COL_AMBER, LIST_X + ROW_W - mx);
     }
 
     if (!cat || cat->host_count == 0 || host_idx >= cat->host_count || cat->hosts[host_idx].profile_count == 0) {
@@ -397,12 +431,6 @@ static void render_games_view(uint32_t* fb, uint32_t sp,
     }
 
     const VesperHost* h = &cat->hosts[host_idx];
-    const VesperConsoleTitle* eff_host = vesper_console_find(cc, h->title_id_str);
-    if (!eff_host) {
-        const char* sel_tid = h->is_switch1 ? (cc ? cc->selected_sw1_str : NULL)
-                                            : (cc ? cc->selected_sw2_str : NULL);
-        if (sel_tid && sel_tid[0]) eff_host = vesper_console_find(cc, sel_tid);
-    }
     size_t page_start = (prof_idx / LIST_PAGE) * LIST_PAGE;
 
     for (size_t slot = 0; slot < LIST_PAGE; slot++) {
@@ -411,11 +439,24 @@ static void render_games_view(uint32_t* fb, uint32_t sp,
         const VesperProfile* p = &h->profiles[idx];
         bool sel = (idx == prof_idx);
         uint64_t eff_tid = h->title_id;
+        const char* eff_tid_str = h->title_id_str;
         if (!p->has_exefs_nsp && cc) {
-            if (h->is_switch1 && cc->selected_sw1_tid != 0) eff_tid = cc->selected_sw1_tid;
-            else if (!h->is_switch1 && cc->selected_sw2_tid != 0) eff_tid = cc->selected_sw2_tid;
+            if (h->is_switch1) {
+                if (cc->selected_sw1_tid != 0) {
+                    eff_tid = cc->selected_sw1_tid;
+                    eff_tid_str = cc->selected_sw1_str;
+                }
+            } else if (p->is_s2e_game) {
+                eff_tid = cc->selected_s2e_tid;
+                eff_tid_str = cc->selected_s2e_str;
+            } else {
+                eff_tid = cc->selected_sw2_tid;
+                eff_tid_str = cc->selected_sw2_str;
+            }
         }
-        bool active = vesper_profile_is_live(rs, p, eff_tid);
+        const VesperConsoleTitle* eff_host = (eff_tid_str && eff_tid_str[0])
+                                           ? vesper_console_find(cc, eff_tid_str) : NULL;
+        bool active = (eff_tid != 0) && vesper_profile_is_live(rs, p, eff_tid);
         bool on_other_host = !active && vesper_profile_is_live(rs, p, 0);
         const char* title = p->display_name[0] ? p->display_name : p->name;
 
@@ -434,7 +475,7 @@ static void render_games_view(uint32_t* fb, uint32_t sp,
             draw_text_aa(fb, sp, &FONT_MD, LIST_X + 16 + (VESPER_ICON_SZ - text_width(&FONT_MD, mono)) / 2, y + 28, mono, COL_TEXT);
         }
 
-        /* Clean Display Name + optional version */
+        /* Clean Display Name + optional S2E badge & version */
         int tx = LIST_X + 86;
         char title_line[128];
         if (p->version[0]) {
@@ -442,15 +483,22 @@ static void render_games_view(uint32_t* fb, uint32_t sp,
         } else {
             snprintf(title_line, sizeof(title_line), "%s", title);
         }
-        draw_text_trunc(fb, sp, &FONT_MD, tx, y + 14, title_line, COL_TEXT, 580);
+        if (p->is_s2e_game && !h->is_switch1 && !h->is_s2e) {
+            int bw = draw_pill(fb, sp, &FONT_SM, tx, y + 13, "S2E", COL_GREEN_BG, COL_GREEN, COL_GREEN);
+            draw_text_trunc(fb, sp, &FONT_MD, tx + bw + 10, y + 14, title_line, COL_TEXT, 570 - bw);
+        } else {
+            draw_text_trunc(fb, sp, &FONT_MD, tx, y + 14, title_line, COL_TEXT, 580);
+        }
 
         /* Specs + Host Compatibility Traffic Light */
-        VesperCompatResult compat = vesper_eval_host_compat(p, eff_host, h->is_switch1);
+        bool si_on = (kh && kh->has_native_lfs && kh->opts.standin_enabled && p->has_exefs_dir);
+        bool sd_on = (si_on && kh->opts.sd_saves_enabled);
+        VesperCompatResult compat = vesper_eval_host_compat(p, eff_host, h->is_switch1, si_on, sd_on);
         uint32_t dot_col = (compat.level >= 2) ? COL_GREEN : (compat.level == 1 ? COL_AMBER : COL_RED);
         draw_circle(fb, sp, tx + 6, y + 58, 5, dot_col);
 
-        char ex_sz[20] = "", rm_sz[20] = "", sub[220] = "";
-        char rom_part[48] = "", exe_part[48] = "", pat_part[24] = "";
+        char ex_sz[20] = "", rm_sz[20] = "", sub[240] = "";
+        char rom_part[48] = "", exe_part[48] = "", pat_part[24] = "", aoc_part[24] = "";
         if (p->has_romfs_bin) {
             vesper_fmt_size(p->romfs_bin_size, rm_sz, sizeof(rm_sz));
             snprintf(rom_part, sizeof(rom_part), p->romfs_is_split ? "%s (FAT32)" : "%s", rm_sz);
@@ -472,10 +520,14 @@ static void render_games_view(uint32_t* fb, uint32_t sp,
                 snprintf(pat_part, sizeof(pat_part), "%zu/%zu IPS", p->enabled_patch_count, p->patch_count);
             }
         }
+        if (p->aoc_count > 0) {
+            snprintf(aoc_part, sizeof(aoc_part), "%u AOC", (unsigned)p->aoc_count);
+        }
         size_t slen = (size_t)snprintf(sub, sizeof(sub), "%s", compat.reason);
         if (rom_part[0]) slen += (size_t)snprintf(sub + slen, sizeof(sub) - slen, "  |  %s", rom_part);
         if (exe_part[0]) slen += (size_t)snprintf(sub + slen, sizeof(sub) - slen, "  |  %s", exe_part);
-        if (pat_part[0]) snprintf(sub + slen, sizeof(sub) - slen, "  |  %s", pat_part);
+        if (pat_part[0]) slen += (size_t)snprintf(sub + slen, sizeof(sub) - slen, "  |  %s", pat_part);
+        if (aoc_part[0]) snprintf(sub + slen, sizeof(sub) - slen, "  |  %s", aoc_part);
         draw_text_trunc(fb, sp, &FONT_SM, tx + 18, y + 48, sub, (compat.level == 0) ? COL_RED : (compat.level == 1 ? COL_AMBER : COL_MUTED), 548);
 
         /* Right clear action / status pill */
@@ -510,35 +562,51 @@ static void render_hosts_view(uint32_t* fb, uint32_t sp,
 
     const char* flbl = (filter_mode == HOST_FILTER_SW1) ? "Filter: SW1 Only"
                      : (filter_mode == HOST_FILTER_SW2) ? "Filter: SW2 Only"
-                     : "Filter: All (SW1 + SW2)";
+                     : (filter_mode == HOST_FILTER_S2E) ? "Filter: S2E Only"
+                     : "Filter: All (SW1/SW2/S2E)";
     uint32_t fbg = (filter_mode == HOST_FILTER_SW1) ? COL_PURPLE_BG
-                 : (filter_mode == HOST_FILTER_SW2) ? COL_CYAN_BG : COL_CARD;
+                 : (filter_mode == HOST_FILTER_SW2) ? COL_CYAN_BG
+                 : (filter_mode == HOST_FILTER_S2E) ? COL_GREEN_BG : COL_CARD;
     uint32_t ffg = (filter_mode == HOST_FILTER_SW1) ? COL_PURPLE
-                 : (filter_mode == HOST_FILTER_SW2) ? COL_CYAN : COL_TEXT;
+                 : (filter_mode == HOST_FILTER_SW2) ? COL_CYAN
+                 : (filter_mode == HOST_FILTER_S2E) ? COL_GREEN : COL_TEXT;
     draw_pill(fb, sp, &FONT_SM, LIST_X + 244, 34, flbl, fbg, ffg, ffg);
 
-    /* Active Host Summary Bar */
+    /* Active Host Summary Bar (3 slots: SW1 | SW2 | S2E) */
     draw_card(fb, sp, LIST_X, 92, ROW_W, 66, 12, 1, COL_BORDER, COL_CARD_DEEP, false);
-    draw_circle(fb, sp, LIST_X + 24, 125, 6, COL_PURPLE);
-    char sw1_line[128], sw2_line[128];
+    fill_rect(fb, sp, LIST_X + 313, 104, 1, 42, COL_BORDER);
+    fill_rect(fb, sp, LIST_X + 626, 104, 1, 42, COL_BORDER);
+
+    char sw1_line[128], sw2_line[128], s2e_line[128];
+    draw_circle(fb, sp, LIST_X + 20, 125, 6, COL_PURPLE);
     if (cc && cc->selected_sw1_str[0]) {
-        snprintf(sw1_line, sizeof(sw1_line), "SW1 Host: %s",
+        snprintf(sw1_line, sizeof(sw1_line), "SW1: %s",
                  cc->selected_sw1_name[0] ? cc->selected_sw1_name : cc->selected_sw1_str);
     } else {
-        snprintf(sw1_line, sizeof(sw1_line), "SW1 Host: Not selected");
+        snprintf(sw1_line, sizeof(sw1_line), "SW1: Not set");
     }
-    draw_text_trunc(fb, sp, &FONT_SM, LIST_X + 40, 113, sw1_line,
-                    (cc && cc->selected_sw1_str[0]) ? COL_TEXT : COL_MUTED, 420);
+    draw_text_trunc(fb, sp, &FONT_SM, LIST_X + 34, 113, sw1_line,
+                    (cc && cc->selected_sw1_str[0]) ? COL_TEXT : COL_MUTED, 270);
 
-    draw_circle(fb, sp, LIST_X + 490, 125, 6, COL_CYAN);
+    draw_circle(fb, sp, LIST_X + 333, 125, 6, COL_CYAN);
     if (cc && cc->selected_sw2_str[0]) {
-        snprintf(sw2_line, sizeof(sw2_line), "SW2 Host: %s",
+        snprintf(sw2_line, sizeof(sw2_line), "SW2: %s",
                  cc->selected_sw2_name[0] ? cc->selected_sw2_name : cc->selected_sw2_str);
     } else {
-        snprintf(sw2_line, sizeof(sw2_line), "SW2 Host: Not selected");
+        snprintf(sw2_line, sizeof(sw2_line), "SW2: Not set");
     }
-    draw_text_trunc(fb, sp, &FONT_SM, LIST_X + 506, 113, sw2_line,
-                    (cc && cc->selected_sw2_str[0]) ? COL_TEXT : COL_MUTED, 420);
+    draw_text_trunc(fb, sp, &FONT_SM, LIST_X + 347, 113, sw2_line,
+                    (cc && cc->selected_sw2_str[0]) ? COL_TEXT : COL_MUTED, 270);
+
+    draw_circle(fb, sp, LIST_X + 646, 125, 6, COL_GREEN);
+    if (cc && cc->selected_s2e_str[0]) {
+        snprintf(s2e_line, sizeof(s2e_line), "S2E: %s",
+                 cc->selected_s2e_name[0] ? cc->selected_s2e_name : cc->selected_s2e_str);
+    } else {
+        snprintf(s2e_line, sizeof(s2e_line), "S2E: Not set");
+    }
+    draw_text_trunc(fb, sp, &FONT_SM, LIST_X + 660, 113, s2e_line,
+                    (cc && cc->selected_s2e_str[0]) ? COL_TEXT : COL_MUTED, 268);
 
     size_t indices[VESPER_MAX_CONSOLE_TITLES];
     size_t fcount = vesper_console_filter(cc, filter_mode, indices, VESPER_MAX_CONSOLE_TITLES);
@@ -563,7 +631,7 @@ static void render_hosts_view(uint32_t* fb, uint32_t sp,
         draw_card(fb, sp, LIST_X, HOSTS_Y, ROW_W, 160, 16, 1, COL_BORDER, COL_CARD, true);
         draw_text_aa(fb, sp, &FONT_MD, LIST_X + 32, HOSTS_Y + 36, "No installed titles match this filter", COL_AMBER);
         draw_text_aa(fb, sp, &FONT_SM, LIST_X + 32, HOSTS_Y + 82,
-                     "Press [X] to switch filter (All / SW1 / SW2) or [Y] to rescan.", COL_MUTED);
+                     "Press [X] to switch filter (All / SW1 / SW2 / S2E) or [Y] to rescan.", COL_MUTED);
         return;
     }
 
@@ -577,17 +645,18 @@ static void render_hosts_view(uint32_t* fb, uint32_t sp,
         bool sel = (pos == ct_idx);
         bool is_active_host = t->is_switch1
             ? (strcmp(cc->selected_sw1_str, t->title_id_str) == 0)
-            : (strcmp(cc->selected_sw2_str, t->title_id_str) == 0);
+            : (t->is_s2e ? (strcmp(cc->selected_s2e_str, t->title_id_str) == 0)
+                         : (strcmp(cc->selected_sw2_str, t->title_id_str) == 0));
 
         int y = HOSTS_Y + (int)slot * (HOSTS_ROW_H + HOSTS_GAP);
         uint32_t border = sel ? COL_CYAN : (is_active_host ? COL_GREEN : COL_BORDER);
         uint32_t bg     = sel ? COL_CARD_HOVER : COL_CARD;
         draw_card(fb, sp, LIST_X, y, ROW_W, HOSTS_ROW_H, 14, sel ? 3 : 1, border, bg, true);
 
-        /* Left Host icon (from Switch 2 ns control data) or SW1/SW2 tile fallback */
-        uint32_t tbg = t->is_switch1 ? COL_PURPLE_BG : COL_CYAN_BG;
-        uint32_t tfg = t->is_switch1 ? COL_PURPLE : COL_CYAN;
-        const char* tag = t->is_switch1 ? "SW1" : "SW2";
+        /* Left Host icon (from Switch 2 ns control data) or SW1/SW2/S2E tile fallback */
+        uint32_t tbg = t->is_s2e ? COL_GREEN_BG : (t->is_switch1 ? COL_PURPLE_BG : COL_CYAN_BG);
+        uint32_t tfg = t->is_s2e ? COL_GREEN : (t->is_switch1 ? COL_PURPLE : COL_CYAN);
+        const char* tag = t->is_s2e ? "S2E" : (t->is_switch1 ? "SW1" : "SW2");
         if (t->icon_rgba) {
             blit_rounded_icon(fb, sp, LIST_X + 18, y + 16, VESPER_ICON_SZ, VESPER_ICON_SZ, 11, t->icon_rgba);
         } else {
@@ -612,6 +681,7 @@ static void render_hosts_view(uint32_t* fb, uint32_t sp,
 
         char caps[180];
         size_t clen = (size_t)snprintf(caps, sizeof(caps), "%s", grade_lbl);
+        if (t->is_s2e)             clen += (size_t)snprintf(caps + clen, sizeof(caps) - clen, "  |  Switch 2 Ed.");
         if (t->logo_handling == 0) clen += (size_t)snprintf(caps + clen, sizeof(caps) - clen, "  |  Auto Logo");
         if (t->save_mb > 0)        clen += (size_t)snprintf(caps + clen, sizeof(caps) - clen, "  |  %uMB Save", (unsigned)t->save_mb);
         if (t->cache_mb > 0)       clen += (size_t)snprintf(caps + clen, sizeof(caps) - clen, "  |  Cache");
@@ -717,7 +787,7 @@ static void render_saves_view(uint32_t* fb, uint32_t sp,
     if (sv && sv->user_count > 0) {
         snprintf(hdr_line, sizeof(hdr_line), "Host: %.26s (%s)  |  User: %.16s (%zu/%zu)  |  Slot: %.20s",
                  host_name ? host_name : (host_tid[0] ? host_tid : "None"),
-                 h ? (h->is_switch1 ? "SW1" : "SW2") : "-",
+                 h ? (h->is_switch1 ? "SW1" : (h->is_s2e ? "S2E" : "SW2")) : "-",
                  sv->users[sv->selected_user].nickname, sv->selected_user + 1, sv->user_count,
                  sv->active_owner);
     } else {
@@ -726,51 +796,62 @@ static void render_saves_view(uint32_t* fb, uint32_t sp,
     }
     draw_text_trunc(fb, sp, &FONT_SM, LIST_X + 24, 102, hdr_line, COL_CYAN, ROW_W - 48);
 
-    size_t sel = kh ? (kh->sys_sel % 6) : 0;
+    size_t sel = kh ? (kh->sys_sel % 8) : 0;
     const int col_w = (ROW_W - 60) / 2;
     const int col_x[2] = { LIST_X + 24, LIST_X + 36 + col_w };
-    const int row_y[3] = { 138, 210, 282 };
+    const int row_y[4] = { 134, 190, 246, 302 };
 
-    const char* titles[6] = {
-        "Auto Save-Swap",
-        "Restore _stock Save",
+    const char* titles[8] = {
+        "Service Stand-in (SAC+AOC)",
+        "SD Direct Saves (No Swap)",
+        "Restore _stock NAND Save",
         "Restore Factory Backup",
+        "Auto NAND Save-Swap",
         "kaihen.ini: LayeredFS",
         "kaihen.ini: Override Key",
         "kaihen.ini: Cheat Attach"
     };
-    char vals[6][40];
-    uint32_t vcol[6];
+    char vals[8][40];
+    uint32_t vcol[8];
 
-    snprintf(vals[0], sizeof(vals[0]), "%s", (sv && sv->auto_swap_enabled) ? "ON" : "OFF");
-    vcol[0] = (sv && sv->auto_swap_enabled) ? COL_GREEN : COL_AMBER;
+    bool si_en = (!kh || kh->opts.standin_enabled);
+    bool sd_en = (si_en && (!kh || kh->opts.sd_saves_enabled));
 
-    snprintf(vals[1], sizeof(vals[1]), "%s", (sv && strcmp(sv->active_owner, "_stock") == 0) ? "Already _stock" : "Press A");
-    vcol[1] = (sv && strcmp(sv->active_owner, "_stock") == 0) ? COL_MUTED : COL_CYAN;
+    snprintf(vals[0], sizeof(vals[0]), "%s", si_en ? "ON" : "OFF");
+    vcol[0] = si_en ? COL_GREEN : COL_AMBER;
 
-    snprintf(vals[2], sizeof(vals[2]), "%s", has_init_bak ? "Available (A)" : "None yet");
-    vcol[2] = has_init_bak ? COL_AMBER : COL_DIM;
+    snprintf(vals[1], sizeof(vals[1]), "%s", !si_en ? "Need Stand-in" : (sd_en ? "ON (SD)" : "OFF (NAND)"));
+    vcol[1] = sd_en ? COL_CYAN : COL_AMBER;
 
-    snprintf(vals[3], sizeof(vals[3]), "%s", (!kh || kh->ini.layeredfs_enabled) ? "ON" : "OFF");
-    vcol[3] = (!kh || kh->ini.layeredfs_enabled) ? COL_GREEN : COL_RED;
+    snprintf(vals[2], sizeof(vals[2]), "%s", (sv && strcmp(sv->active_owner, "_stock") == 0) ? "Already _stock" : "Press A");
+    vcol[2] = (sv && strcmp(sv->active_owner, "_stock") == 0) ? COL_MUTED : COL_CYAN;
 
-    snprintf(vals[4], sizeof(vals[4]), "%s", (kh && kh->ini.override_key[0]) ? kh->ini.override_key : "R");
-    vcol[4] = COL_CYAN;
+    snprintf(vals[3], sizeof(vals[3]), "%s", has_init_bak ? "Available (A)" : "None yet");
+    vcol[3] = has_init_bak ? COL_AMBER : COL_DIM;
 
-    snprintf(vals[5], sizeof(vals[5]), "%s", (kh && kh->ini.attach_enabled) ? "ON" : "OFF");
-    vcol[5] = (kh && kh->ini.attach_enabled) ? COL_PURPLE : COL_MUTED;
+    snprintf(vals[4], sizeof(vals[4]), "%s", sd_en ? "Bypassed (SD)" : ((sv && sv->auto_swap_enabled) ? "ON" : "OFF"));
+    vcol[4] = sd_en ? COL_CYAN : ((sv && sv->auto_swap_enabled) ? COL_GREEN : COL_AMBER);
 
-    for (size_t i = 0; i < 6; i++) {
-        int cx = col_x[i / 3];
-        int cy = row_y[i % 3];
+    snprintf(vals[5], sizeof(vals[5]), "%s", (!kh || kh->ini.layeredfs_enabled) ? "ON" : "OFF");
+    vcol[5] = (!kh || kh->ini.layeredfs_enabled) ? COL_GREEN : COL_RED;
+
+    snprintf(vals[6], sizeof(vals[6]), "%s", (kh && kh->ini.override_key[0]) ? kh->ini.override_key : "R");
+    vcol[6] = COL_CYAN;
+
+    snprintf(vals[7], sizeof(vals[7]), "%s", (kh && kh->ini.attach_enabled) ? "ON" : "OFF");
+    vcol[7] = (kh && kh->ini.attach_enabled) ? COL_PURPLE : COL_MUTED;
+
+    for (size_t i = 0; i < 8; i++) {
+        int cx = col_x[i / 4];
+        int cy = row_y[i % 4];
         bool is_sel = (i == sel);
-        draw_card(fb, sp, cx, cy, col_w, 60, 10, is_sel ? 2 : 1,
+        draw_card(fb, sp, cx, cy, col_w, 48, 10, is_sel ? 2 : 1,
                   is_sel ? COL_CYAN : COL_BORDER,
                   is_sel ? COL_CARD_HOVER : COL_CARD_DEEP, false);
-        draw_text_trunc(fb, sp, &FONT_SM, cx + 16, cy + 18, titles[i],
+        draw_text_trunc(fb, sp, &FONT_SM, cx + 14, cy + 12, titles[i],
                         is_sel ? COL_TEXT : COL_MUTED, col_w - 150);
-        int vw = text_width(&FONT_SM, vals[i]) + 22;
-        draw_pill(fb, sp, &FONT_SM, cx + col_w - vw - 12, cy + 14, vals[i],
+        int vw = text_width(&FONT_SM, vals[i]) + 20;
+        draw_pill(fb, sp, &FONT_SM, cx + col_w - vw - 10, cy + 8, vals[i],
                   COL_CARD, vcol[i], vcol[i]);
     }
 
@@ -824,13 +905,15 @@ static void render_saves_view(uint32_t* fb, uint32_t sp,
     draw_text_aa(fb, sp, &FONT_SM, LIST_X + 150, 484, sd_str, sd_col);
 
     /* Library Health Summary */
-    size_t n_sw2 = 0, n_sw1 = 0, n_meta = 0, n_ips = 0, n_icons = 0;
+    size_t n_sw2 = 0, n_s2e = 0, n_sw1 = 0, n_meta = 0, n_ips = 0, n_icons = 0;
     if (cat) {
         for (size_t hi = 0; hi < cat->host_count; hi++) {
             const VesperHost* hh = &cat->hosts[hi];
             for (size_t pi = 0; pi < hh->profile_count; pi++) {
                 const VesperProfile* pp = &hh->profiles[pi];
-                if (hh->is_switch1) n_sw1++; else n_sw2++;
+                if (hh->is_switch1) n_sw1++;
+                else if (hh->is_s2e || pp->is_s2e_game) n_s2e++;
+                else n_sw2++;
                 if (pp->has_meta_bin) n_meta++;
                 if (pp->enabled_patch_count > 0) n_ips++;
                 if (pp->icon_rgba) n_icons++;
@@ -838,8 +921,8 @@ static void render_saves_view(uint32_t* fb, uint32_t sp,
         }
     }
     char lib_str[128];
-    snprintf(lib_str, sizeof(lib_str), "%zu SW2  |  %zu SW1  |  %zu meta.bin  |  %zu IPS  |  %zu icons",
-             n_sw2, n_sw1, n_meta, n_ips, n_icons);
+    snprintf(lib_str, sizeof(lib_str), "%zu SW2  |  %zu S2E  |  %zu SW1  |  %zu meta  |  %zu IPS  |  %zu icons",
+             n_sw2, n_s2e, n_sw1, n_meta, n_ips, n_icons);
     draw_text_aa(fb, sp, &FONT_SM, LIST_X + 28, 512, "Library:", COL_MUTED);
     draw_text_trunc(fb, sp, &FONT_SM, LIST_X + 150, 512, lib_str, COL_TEXT, ROW_W - 180);
 
@@ -941,15 +1024,20 @@ void vesper_gui_render(KaiVesperTab active_tab,
         snprintf(uline, sizeof(uline), "User: %.14s", sv->users[sv->selected_user].nickname);
         draw_text_trunc(fb, sp, &FONT_SM, 32, 570, uline, COL_TEXT, 200);
         char sline[48];
-        snprintf(sline, sizeof(sline), "Auto-Save: %s", sv->auto_swap_enabled ? "ON" : "OFF");
-        draw_text_aa(fb, sp, &FONT_SM, 32, 600, sline, sv->auto_swap_enabled ? COL_PURPLE : COL_DIM);
+        if (kh && kh->has_native_lfs && kh->opts.standin_enabled && kh->opts.sd_saves_enabled) {
+            snprintf(sline, sizeof(sline), "Saves: SD Direct");
+            draw_text_aa(fb, sp, &FONT_SM, 32, 600, sline, COL_CYAN);
+        } else {
+            snprintf(sline, sizeof(sline), "Auto-Save: %s", sv->auto_swap_enabled ? "ON" : "OFF");
+            draw_text_aa(fb, sp, &FONT_SM, 32, 600, sline, sv->auto_swap_enabled ? COL_PURPLE : COL_DIM);
+        }
     } else {
         draw_text_aa(fb, sp, &FONT_SM, 32, 576, "Empty profile", COL_MUTED);
         draw_text_aa(fb, sp, &FONT_SM, 32, 602, "recommended", COL_MUTED);
     }
 
     /* Main Right View */
-    if (active_tab == TAB_LIBRARY)      render_games_view(fb, sp, rs, cat, cc, host_idx, prof_idx);
+    if (active_tab == TAB_LIBRARY)      render_games_view(fb, sp, kh, rs, cat, cc, host_idx, prof_idx);
     else if (active_tab == TAB_HOSTS)   render_hosts_view(fb, sp, cc, host_filter, ct_idx);
     else if (active_tab == TAB_SYSTEM)  render_saves_view(fb, sp, kh, rs, sv, cat, cc, host_idx, sd_space);
     else                                render_guide_view(fb, sp);
@@ -987,17 +1075,17 @@ void vesper_gui_render(KaiVesperTab active_tab,
         bx += draw_btn_hint(fb, sp, bx, by, ">", COL_CARD, COL_CYAN, "Mods/IPS", COL_TEXT);
         bx += draw_btn_hint(fb, sp, bx, by, "X", COL_CORAL, COL_BG, "Stock", COL_TEXT);
         if (cat && cat->host_count > 1) {
-            bx += draw_btn_hint(fb, sp, bx, by, "ZR", COL_PURPLE_BG, COL_PURPLE, "Host", COL_TEXT);
+            bx += draw_btn_hint(fb, sp, bx, by, "ZR", COL_PURPLE_BG, COL_PURPLE, "SW2/S2E/SW1", COL_TEXT);
         }
         bx += draw_btn_hint(fb, sp, bx, by, "Y", COL_CARD, COL_TEXT, "Refresh", COL_MUTED);
     } else if (active_tab == TAB_HOSTS) {
         bx += draw_btn_hint(fb, sp, bx, by, "A", COL_CYAN, COL_BG, "Set as Host", COL_TEXT);
-        bx += draw_btn_hint(fb, sp, bx, by, "X", COL_PURPLE_BG, COL_PURPLE, "Filter SW1/SW2", COL_TEXT);
+        bx += draw_btn_hint(fb, sp, bx, by, "X", COL_PURPLE_BG, COL_PURPLE, "Filter SW1/SW2/S2E", COL_TEXT);
         bx += draw_btn_hint(fb, sp, bx, by, "Y", COL_CARD, COL_TEXT, "Rescan Console", COL_MUTED);
     } else if (active_tab == TAB_SYSTEM) {
         bx += draw_btn_hint(fb, sp, bx, by, "A", COL_CYAN, COL_BG, "Select / Toggle", COL_TEXT);
         if (cat && cat->host_count > 1) {
-            bx += draw_btn_hint(fb, sp, bx, by, "ZR", COL_PURPLE_BG, COL_PURPLE, "Host", COL_TEXT);
+            bx += draw_btn_hint(fb, sp, bx, by, "ZR", COL_PURPLE_BG, COL_PURPLE, "SW2/S2E/SW1", COL_TEXT);
         }
         bx += draw_btn_hint(fb, sp, bx, by, "ZL", COL_CARD, COL_TEXT, "Account", COL_TEXT);
         bx += draw_btn_hint(fb, sp, bx, by, "B", COL_CARD, COL_TEXT, "Safe Check", COL_TEXT);

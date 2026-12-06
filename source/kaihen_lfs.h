@@ -24,10 +24,32 @@ bool vesper_kaihen_lfs_find_staged(const char* src_mount_dir, char* out_staged_d
 /* Checks if ANY game is currently staged by KaiVesper inside sdmc:/kaihen/contents/. */
 bool vesper_kaihen_lfs_has_any_active(char* out_name, size_t out_name_len);
 
+/* Stand-in runtime module options (Service Stand-in + SD Direct Saves + AOC/S2E) */
+typedef struct {
+    bool enable_standin;    /* Inject embedded Stand-in subsdk into free subsdk0..9 slot */
+    bool enable_sd_saves;   /* Redirect Account/Device/Temp/Cache saves to sdmc:/vesper/sd_saves/<slug> */
+    bool enable_aoc;        /* Mount bundled aoc_*.romfs.bin / romfs_p0.bin via Stand-in */
+} VesperStandinOpts;
+
+/* Persistent KaiVesper experimental options (sdmc:/vesper/options.cfg) */
+typedef struct {
+    bool standin_enabled;
+    bool sd_saves_enabled;
+} VesperOptions;
+
+void vesper_options_load(VesperOptions* out);
+bool vesper_options_save(const VesperOptions* cfg);
+
+/* Returns true if `prof` has a 64-bit exefs/main eligible for Stand-in injection. */
+bool vesper_profile_can_use_standin(const VesperProfile* prof, bool is_switch1);
+
 /* Atomically hot-swaps `prof` into sdmc:/kaihen/contents/<HOST_FOLDER_ID>/ + exefs_patches
- * (zero-copy rename() on microSD, auto-generates *.stub for unused Host subsdk modules). */
+ * (zero-copy rename() on microSD, auto-injects Stand-in when enabled, auto-generates *.stub).
+ * If `out_standin_injected` is non-NULL, reports whether Stand-in subsdk was injected. */
 bool vesper_kaihen_lfs_activate(uint64_t host_tid, const VesperProfile* prof,
-                                bool* out_was_swap, char* err_buf, size_t err_len);
+                                const VesperStandinOpts* standin_opts,
+                                bool* out_was_swap, bool* out_standin_injected,
+                                char* err_buf, size_t err_len);
 
 /* Restores staged game files from sdmc:/kaihen/contents/<HOST_FOLDER_ID>/ back to their original
  * folder and removes KaiVesper-managed stubs and exefs_patches. */

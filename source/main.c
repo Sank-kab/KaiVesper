@@ -91,9 +91,10 @@ int main(int argc, char** argv) {
     query_sd_space(&sd_space);
     VesperPatchModal patch_modal = {false, 0};
     bool patches_dirty = false;
+    bool opts_dirty = false;
 
     vesper_console_scan(cc);
-    vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str);
+    vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str, cc->selected_s2e_str);
 
     KaiVesperTab tab = TAB_LIBRARY;
     size_t host_idx = 0;
@@ -152,10 +153,18 @@ int main(int argc, char** argv) {
                     tab = (KaiVesperTab)hit_tab;
                     dirty = true;
                 } else if (tab == TAB_LIBRARY) {
-                    int hit = vesper_gui_hit_test_card(cat, host_idx, prof_idx, tx, ty);
-                    if (hit >= 0 && (size_t)hit != prof_idx) {
-                        prof_idx = (size_t)hit;
+                    int hit_sec = vesper_gui_hit_test_section(cat, tx, ty);
+                    if (hit_sec >= 0 && (size_t)hit_sec < cat->host_count && (size_t)hit_sec != host_idx) {
+                        host_idx = (size_t)hit_sec;
+                        prof_idx = 0;
+                        vesper_save_refresh_owner(&sv, cat->hosts[host_idx].title_id_str);
                         dirty = true;
+                    } else {
+                        int hit = vesper_gui_hit_test_card(cat, host_idx, prof_idx, tx, ty);
+                        if (hit >= 0 && (size_t)hit != prof_idx) {
+                            prof_idx = (size_t)hit;
+                            dirty = true;
+                        }
                     }
                 } else if (tab == TAB_HOSTS) {
                     int hit = vesper_gui_hit_test_host_row(filtered_ct_count, ct_idx, tx, ty);
@@ -239,13 +248,13 @@ int main(int argc, char** argv) {
             }
         } else if (tab == TAB_SYSTEM) {
             if (kDown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
-                kh.sys_sel = (kh.sys_sel / 3) * 3 + ((kh.sys_sel % 3) + 1) % 3;
+                kh.sys_sel = (kh.sys_sel / 4) * 4 + ((kh.sys_sel % 4) + 1) % 4;
                 dirty = true;
             } else if (kDown & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
-                kh.sys_sel = (kh.sys_sel / 3) * 3 + ((kh.sys_sel % 3) + 2) % 3;
+                kh.sys_sel = (kh.sys_sel / 4) * 4 + ((kh.sys_sel % 4) + 3) % 4;
                 dirty = true;
             } else if (kDown & (HidNpadButton_Left | HidNpadButton_StickLLeft | HidNpadButton_Right | HidNpadButton_StickLRight)) {
-                kh.sys_sel = (kh.sys_sel + 3) % 6;
+                kh.sys_sel = (kh.sys_sel + 4) % 8;
                 dirty = true;
             }
         }
@@ -256,12 +265,12 @@ int main(int argc, char** argv) {
                 const VesperConsoleTitle* t = &cc->titles[filtered_ct[ct_idx]];
                 char err[160] = {0};
                 if (vesper_console_select_host(cc, t, err, sizeof(err))) {
-                    vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str);
+                    vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str, cc->selected_s2e_str);
                     if (host_idx >= cat->host_count) host_idx = 0;
                     if (cat->host_count > 0 && prof_idx >= cat->hosts[host_idx].profile_count) prof_idx = 0;
                     snprintf(status, sizeof(status),
-                             "%s Host set: '%s'! Created /ns2jb-modloader/contents/%s/games/",
-                             t->is_switch1 ? "SW1" : "SW2", t->name, t->title_id_str);
+                             "%s Host set: '%s'! Games of this class will auto-route here.",
+                             t->is_switch1 ? "SW1" : (t->is_s2e ? "S2E" : "SW2"), t->name);
                     kind = TOAST_OK;
                 } else {
                     snprintf(status, sizeof(status), "Host select failed: %.180s", err);
@@ -269,19 +278,20 @@ int main(int argc, char** argv) {
                 }
                 dirty = true;
             } else if (kDown & HidNpadButton_X) {
-                host_filter = (HostFilterMode)((host_filter + 1) % 3);
+                host_filter = (HostFilterMode)((host_filter + 1) % 4);
                 ct_idx = 0;
                 snprintf(status, sizeof(status), "Filter: %s",
                          host_filter == HOST_FILTER_SW1 ? "Switch 1 (01...) only"
-                         : host_filter == HOST_FILTER_SW2 ? "Switch 2 (04...) only"
-                         : "All console titles (SW1 + SW2)");
+                         : host_filter == HOST_FILTER_SW2 ? "Native Switch 2 (04...) only"
+                         : host_filter == HOST_FILTER_S2E ? "Switch 2 Editions (S2E) only"
+                         : "All console titles (SW1 + SW2 + S2E)");
                 kind = TOAST_INFO;
                 dirty = true;
             } else if (kDown & HidNpadButton_Y) {
                 snprintf(status, sizeof(status), "Scanning installed Switch 1 & Switch 2 titles...");
                 vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
                 vesper_console_scan(cc);
-                vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str);
+                vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str, cc->selected_s2e_str);
                 ct_idx = 0;
                 snprintf(status, sizeof(status), "Found %zu installed title(s) on console.", cc->count);
                 kind = TOAST_OK;
@@ -303,11 +313,11 @@ int main(int argc, char** argv) {
                 host_idx = (host_idx + 1) % cat->host_count;
                 prof_idx = 0;
                 vesper_save_refresh_owner(&sv, cat->hosts[host_idx].title_id_str);
-                const char* hn = vesper_console_lookup_name(cc, cat->hosts[host_idx].title_id_str);
-                snprintf(status, sizeof(status), "Switched Host: %s (%s)  |  Slot: %s",
-                         hn ? hn : cat->hosts[host_idx].title_id_str,
-                         cat->hosts[host_idx].is_switch1 ? "SW1" : "SW2",
-                         sv.active_owner);
+                const VesperHost* nh = &cat->hosts[host_idx];
+                const char* hn = nh->title_id_str[0] ? vesper_console_lookup_name(cc, nh->title_id_str) : NULL;
+                const char* sec_lbl = nh->is_switch1 ? "SW1" : (nh->is_s2e ? "S2E" : "SW2");
+                snprintf(status, sizeof(status), "Section: %s  |  Host: %s",
+                         sec_lbl, hn ? hn : (nh->title_id_str[0] ? nh->title_id_str : "Not set (pick in Hosts)"));
                 kind = TOAST_INFO;
                 dirty = true;
             } else if (sv.user_count > 1) {
@@ -327,20 +337,31 @@ int main(int argc, char** argv) {
         } else if (tab == TAB_SYSTEM && (kDown & HidNpadButton_A)) {
             char err[200] = {0};
             if (kh.sys_sel == 0) {
-                sv.auto_swap_enabled = !sv.auto_swap_enabled;
-                snprintf(status, sizeof(status), "Auto Save-Swap: %s",
-                         sv.auto_swap_enabled ? "ON (same-account save isolation active)" : "OFF");
-                kind = sv.auto_swap_enabled ? TOAST_OK : TOAST_WARN;
+                kh.opts.standin_enabled = !kh.opts.standin_enabled;
+                vesper_options_save(&kh.opts);
+                opts_dirty = true;
+                snprintf(status, sizeof(status), "Service Stand-in (SAC+AOC): %s  (re-select active game with [A] to apply)",
+                         kh.opts.standin_enabled ? "ON" : "OFF");
+                kind = kh.opts.standin_enabled ? TOAST_OK : TOAST_WARN;
             } else if (kh.sys_sel == 1) {
+                kh.opts.sd_saves_enabled = !kh.opts.sd_saves_enabled;
+                if (kh.opts.sd_saves_enabled) kh.opts.standin_enabled = true;
+                vesper_options_save(&kh.opts);
+                opts_dirty = true;
+                snprintf(status, sizeof(status), "SD Direct Saves (Acct+Dev+Temp+Cache -> /vesper/sd_saves/): %s",
+                         kh.opts.sd_saves_enabled ? "ON (Host NAND untouched!)" : "OFF (uses NAND Save-Swap)");
+                kind = kh.opts.sd_saves_enabled ? TOAST_OK : TOAST_WARN;
+            } else if (kh.sys_sel == 2) {
                 if (cat->host_count == 0 || sv.user_count == 0) {
                     snprintf(status, sizeof(status), "No active Host or Switch 2 account to restore.");
                     kind = TOAST_WARN;
                 } else {
                     const VesperHost* hh = &cat->hosts[host_idx];
+                    uint64_t save_tid = vesper_console_app_tid(cc, hh->title_id);
                     const char* hn = vesper_console_lookup_name(cc, hh->title_id_str);
                     snprintf(status, sizeof(status), "Restoring _stock save for %s...", hn ? hn : hh->title_id_str);
                     vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
-                    if (vesper_save_swap_profile(&sv, hh->title_id, hh->title_id_str, "_stock", err, sizeof(err))) {
+                    if (vesper_save_swap_profile(&sv, save_tid, hh->title_id_str, "_stock", err, sizeof(err))) {
                         snprintf(status, sizeof(status), "Restored _stock save for %s (%s)!",
                                  hn ? hn : hh->title_id_str, sv.users[sv.selected_user].nickname);
                         kind = TOAST_OK;
@@ -349,16 +370,17 @@ int main(int argc, char** argv) {
                         kind = TOAST_ERR;
                     }
                 }
-            } else if (kh.sys_sel == 2) {
+            } else if (kh.sys_sel == 3) {
                 if (cat->host_count == 0 || sv.user_count == 0) {
                     snprintf(status, sizeof(status), "No active Host or Switch 2 account to restore.");
                     kind = TOAST_WARN;
                 } else {
                     const VesperHost* hh = &cat->hosts[host_idx];
+                    uint64_t save_tid = vesper_console_app_tid(cc, hh->title_id);
                     const char* hn = vesper_console_lookup_name(cc, hh->title_id_str);
                     snprintf(status, sizeof(status), "Restoring _stock_initial_backup for %s...", hn ? hn : hh->title_id_str);
                     vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
-                    if (vesper_save_restore_initial_backup(&sv, hh->title_id, hh->title_id_str, err, sizeof(err))) {
+                    if (vesper_save_restore_initial_backup(&sv, save_tid, hh->title_id_str, err, sizeof(err))) {
                         snprintf(status, sizeof(status), "Restored Factory Backup (_stock_initial_backup) for %s!",
                                  hn ? hn : hh->title_id_str);
                         kind = TOAST_OK;
@@ -367,7 +389,12 @@ int main(int argc, char** argv) {
                         kind = TOAST_ERR;
                     }
                 }
-            } else if (kh.sys_sel == 3) {
+            } else if (kh.sys_sel == 4) {
+                sv.auto_swap_enabled = !sv.auto_swap_enabled;
+                snprintf(status, sizeof(status), "Auto NAND Save-Swap: %s",
+                         sv.auto_swap_enabled ? "ON (fallback when SD Direct Saves is OFF)" : "OFF");
+                kind = sv.auto_swap_enabled ? TOAST_OK : TOAST_WARN;
+            } else if (kh.sys_sel == 5) {
                 kh.ini.layeredfs_enabled = !kh.ini.layeredfs_enabled;
                 if (vesper_kaihen_ini_save(&kh.ini)) {
                     snprintf(status, sizeof(status), "kaihen.ini saved: [layeredfs] enabled = %d (applies next kaiHEN boot)",
@@ -377,7 +404,7 @@ int main(int argc, char** argv) {
                     snprintf(status, sizeof(status), "Failed writing sdmc:/kaihen/config/kaihen.ini");
                     kind = TOAST_ERR;
                 }
-            } else if (kh.sys_sel == 4) {
+            } else if (kh.sys_sel == 6) {
                 static const char* KEYS[] = {"R", "ZR", "L", "ZL", "PLUS", "MINUS"};
                 size_t cur = 0;
                 for (size_t k = 0; k < 6; k++) {
@@ -392,7 +419,7 @@ int main(int argc, char** argv) {
                     snprintf(status, sizeof(status), "Failed writing sdmc:/kaihen/config/kaihen.ini");
                     kind = TOAST_ERR;
                 }
-            } else if (kh.sys_sel == 5) {
+            } else if (kh.sys_sel == 7) {
                 kh.ini.attach_enabled = !kh.ini.attach_enabled;
                 if (vesper_kaihen_ini_save(&kh.ini)) {
                     snprintf(status, sizeof(status), "kaihen.ini saved: [modules] attach = %d (cheat plugins, applies next boot)",
@@ -414,7 +441,7 @@ int main(int argc, char** argv) {
             uint64_t sv_bytes = 0;
             char sv_err[128] = {0};
             bool sv_ok = (cat->host_count > 0) &&
-                vesper_save_probe_readonly(&sv, cat->hosts[host_idx].title_id,
+                vesper_save_probe_readonly(&sv, vesper_console_app_tid(cc, cat->hosts[host_idx].title_id),
                                            cat->hosts[host_idx].title_id_str,
                                            &sv_files, &sv_bytes, sv_err, sizeof(sv_err));
             if (fs_ok && sv_ok) {
@@ -441,7 +468,7 @@ int main(int argc, char** argv) {
             query_sd_space(&sd_space);
             vesper_kaihen_ini_load(&kh.ini);
             vesper_console_scan(cc);
-            vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str);
+            vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str, cc->selected_s2e_str);
             vesper_fs_query_resident(&kh, &rs);
             if (host_idx >= cat->host_count) host_idx = 0;
             if (cat->host_count > 0) {
@@ -466,6 +493,8 @@ int main(int argc, char** argv) {
                     if (need_pack) {
                         char out_img[VESPER_MAX_PATH];
                         char saved_tid[17], saved_name[VESPER_MAX_NAME];
+                        bool saved_sw1 = h->is_switch1;
+                        bool saved_s2e = h->is_s2e;
                         snprintf(out_img, sizeof(out_img), "%s/romfs.bin", p->dir_mount);
                         snprintf(saved_tid, sizeof(saved_tid), "%s", h->title_id_str);
                         snprintf(saved_name, sizeof(saved_name), "%s", p->name);
@@ -481,11 +510,13 @@ int main(int argc, char** argv) {
                             goto next_frame;
                         }
 
-                        vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str);
+                        vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str, cc->selected_s2e_str);
                         host_idx = 0;
                         prof_idx = 0;
                         for (size_t hi = 0; hi < cat->host_count; hi++) {
-                            if (strcmp(cat->hosts[hi].title_id_str, saved_tid) == 0) {
+                            if (cat->hosts[hi].is_switch1 == saved_sw1 &&
+                                cat->hosts[hi].is_s2e == saved_s2e &&
+                                strcmp(cat->hosts[hi].title_id_str, saved_tid) == 0) {
                                 host_idx = hi;
                                 for (size_t pi = 0; pi < cat->hosts[hi].profile_count; pi++) {
                                     if (strcmp(cat->hosts[hi].profiles[pi].name, saved_name) == 0) {
@@ -507,25 +538,46 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                /* Determine effective Host: for loose exefs/ (no baked main.npdm), honor active Console Host choice */
+                /* Determine effective Host: auto-route SW1 -> SW1 Host, native SW2 -> SW2 Host, Switch 2 Ed. -> S2E Host */
                 uint64_t eff_tid = h->title_id;
                 const char* eff_tid_str = h->title_id_str;
                 if (!p->has_exefs_nsp) {
-                    if (h->is_switch1 && cc->selected_sw1_tid != 0) {
-                        eff_tid = cc->selected_sw1_tid;
-                        eff_tid_str = cc->selected_sw1_str;
-                    } else if (!h->is_switch1 && cc->selected_sw2_tid != 0) {
+                    if (h->is_switch1) {
+                        if (cc->selected_sw1_tid != 0) {
+                            eff_tid = cc->selected_sw1_tid;
+                            eff_tid_str = cc->selected_sw1_str;
+                        }
+                    } else if (p->is_s2e_game) {
+                        eff_tid = cc->selected_s2e_tid;
+                        eff_tid_str = cc->selected_s2e_str;
+                    } else {
                         eff_tid = cc->selected_sw2_tid;
                         eff_tid_str = cc->selected_sw2_str;
                     }
                 }
+                if (eff_tid == 0) {
+                    snprintf(status, sizeof(status), "%s",
+                             p->is_s2e_game
+                                 ? "Select an S2E Host (Switch 2 Edition) in Hosts tab [R] first!"
+                                 : (h->is_switch1
+                                        ? "Select a Switch 1 Host in Hosts tab [R] first!"
+                                        : "Select a native Switch 2 Host in Hosts tab [R] first!"));
+                    kind = TOAST_ERR;
+                    dirty = true;
+                    goto next_frame;
+                }
+                uint64_t eff_app_tid = vesper_console_app_tid(cc, eff_tid);
 
-                /* Quick Launch Host: pressing [A] on the already-ACTIVE game FOR THIS EXACT HOST (when no patches changed) */
-                if (!patches_dirty && (rs.installed || kh.has_native_lfs) && vesper_profile_is_live(&rs, p, eff_tid) && eff_tid != 0) {
+                /* Quick Launch Host: pressing [A] on the already-ACTIVE game FOR THIS EXACT HOST (when no patches/options changed) */
+                if (!patches_dirty && !opts_dirty && (rs.installed || kh.has_native_lfs) && vesper_profile_is_live(&rs, p, eff_tid) && eff_tid != 0) {
+                    if (kh.has_native_lfs && kh.opts.standin_enabled && kh.opts.sd_saves_enabled &&
+                        sv.user_count > 0 && vesper_profile_can_use_standin(p, h->is_switch1)) {
+                        vesper_save_migrate_to_sd_direct(&sv, eff_tid_str, p->name);
+                    }
                     const char* hn = vesper_console_lookup_name(cc, eff_tid_str);
                     snprintf(status, sizeof(status), "Requesting direct launch of %s...", hn ? hn : eff_tid_str);
                     vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
-                    Result lrc = appletRequestLaunchApplication(eff_tid, NULL);
+                    Result lrc = appletRequestLaunchApplication(eff_app_tid, NULL);
                     if (R_SUCCEEDED(lrc)) {
                         break;
                     }
@@ -537,12 +589,32 @@ int main(int argc, char** argv) {
                     goto next_frame;
                 }
 
-                /* Step 1: Per-profile save isolation swap (if enabled) */
-                if (sv.auto_swap_enabled && sv.user_count > 0) {
+                bool use_standin = kh.has_native_lfs && kh.opts.standin_enabled && vesper_profile_can_use_standin(p, h->is_switch1);
+                bool use_sd_saves = use_standin && kh.opts.sd_saves_enabled;
+                size_t migrated_saves = 0;
+
+                /* Step 1: Per-profile save isolation swap
+                 * When SD Direct Saves is active via Stand-in, game saves go straight to /vesper/sd_saves/<name>
+                 * without touching Host NAND! If Host NAND still holds an older swapped profile, restore _stock once
+                 * (which also flushes that live NAND save into /vesper/saves/ first), then auto-migrate legacy saves! */
+                if (use_sd_saves) {
+                    if (sv.auto_swap_enabled && sv.user_count > 0) {
+                        vesper_save_refresh_owner(&sv, eff_tid_str);
+                        if (strcmp(sv.active_owner, "_stock") != 0) {
+                            snprintf(status, sizeof(status), "Backing up active NAND save & restoring _stock before SD Direct Saves...");
+                            vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
+                            char save_err[140] = {0};
+                            vesper_save_swap_profile(&sv, eff_app_tid, eff_tid_str, "_stock", save_err, sizeof(save_err));
+                        }
+                    }
+                    if (sv.user_count > 0) {
+                        migrated_saves = vesper_save_migrate_to_sd_direct(&sv, eff_tid_str, p->name);
+                    }
+                } else if (sv.auto_swap_enabled && sv.user_count > 0) {
                     snprintf(status, sizeof(status), "Backing up & swapping saves for '%s'...", p->name);
                     vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
                     char save_err[140] = {0};
-                    if (!vesper_save_swap_profile(&sv, eff_tid, eff_tid_str, p->name, save_err, sizeof(save_err))) {
+                    if (!vesper_save_swap_profile(&sv, eff_app_tid, eff_tid_str, p->name, save_err, sizeof(save_err))) {
                         snprintf(status, sizeof(status), "Save swap aborted: %.160s ([-] to bypass)", save_err);
                         kind = TOAST_ERR;
                         dirty = true;
@@ -572,18 +644,29 @@ int main(int argc, char** argv) {
                     }
                 } else if (kh.has_native_lfs) {
                     bool was_swap = false;
+                    bool standin_inj = false;
+                    VesperStandinOpts sopts = {
+                        .enable_standin = use_standin,
+                        .enable_sd_saves = use_sd_saves,
+                        .enable_aoc = use_standin
+                    };
                     char saved_tid[17], saved_name[VESPER_MAX_NAME], disp_name[VESPER_MAX_NAME];
+                    bool saved_sw1 = h->is_switch1;
+                    bool saved_s2e = h->is_s2e;
                     snprintf(saved_tid, sizeof(saved_tid), "%s", h->title_id_str);
                     snprintf(saved_name, sizeof(saved_name), "%s", p->name);
                     snprintf(disp_name, sizeof(disp_name), "%s", p->display_name[0] ? p->display_name : p->name);
 
                     snprintf(status, sizeof(status), "Hot-swapping '%s' via kaiHEN Native LayeredFS...", disp_name);
                     vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
-                    if (vesper_kaihen_lfs_activate(eff_tid, p, &was_swap, err, sizeof(err))) {
+                    if (vesper_kaihen_lfs_activate(eff_tid, p, &sopts, &was_swap, &standin_inj, err, sizeof(err))) {
                         patches_dirty = false;
-                        vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str);
+                        opts_dirty = false;
+                        vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str, cc->selected_s2e_str);
                         for (size_t hi = 0; hi < cat->host_count; hi++) {
-                            if (strcmp(cat->hosts[hi].title_id_str, saved_tid) == 0) {
+                            if (cat->hosts[hi].is_switch1 == saved_sw1 &&
+                                cat->hosts[hi].is_s2e == saved_s2e &&
+                                strcmp(cat->hosts[hi].title_id_str, saved_tid) == 0) {
                                 host_idx = hi;
                                 for (size_t pi = 0; pi < cat->hosts[hi].profile_count; pi++) {
                                     if (strcmp(cat->hosts[hi].profiles[pi].name, saved_name) == 0) {
@@ -595,10 +678,20 @@ int main(int argc, char** argv) {
                             }
                         }
                         const char* hn = vesper_console_lookup_name(cc, eff_tid_str);
+                        char tag[64];
+                        if (standin_inj && use_sd_saves && migrated_saves > 0) {
+                            snprintf(tag, sizeof(tag), " [SD-Save: migrated %zu file(s)]", migrated_saves);
+                        } else if (standin_inj && use_sd_saves) {
+                            snprintf(tag, sizeof(tag), " [Stand-in+SD-Save]");
+                        } else if (standin_inj) {
+                            snprintf(tag, sizeof(tag), " [Stand-in]");
+                        } else {
+                            tag[0] = '\0';
+                        }
                         snprintf(status, sizeof(status),
-                                 "%s '%s' ready (kaiHEN LFS)! Press [A] again to Launch or [+] for Home (%s).",
+                                 "%s '%s'%s ready! Press [A] to Launch or [+] for Home (%s).",
                                  was_swap ? "HOT-SWAPPED!" : "READY!",
-                                 disp_name,
+                                 disp_name, tag,
                                  hn ? hn : eff_tid_str);
                         kind = TOAST_OK;
                     } else {
@@ -610,7 +703,7 @@ int main(int argc, char** argv) {
                     if (rc == 0) {
                         snprintf(status, sizeof(status), "Staged '%s' on SD (patched kaiHEN required for FS).", p->name);
                         kind = TOAST_WARN;
-                        vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str);
+                        vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str, cc->selected_s2e_str);
                     } else {
                         snprintf(status, sizeof(status), "Staging failed: %.200s", err);
                         kind = TOAST_ERR;
@@ -625,9 +718,15 @@ int main(int argc, char** argv) {
             bool want_save_restore = (sv.user_count > 0) &&
                                      (tab == TAB_SYSTEM ? true : sv.auto_swap_enabled);
             if (want_save_restore) {
+                vesper_save_refresh_owner(&sv, h->title_id_str);
+                if (tab != TAB_SYSTEM && strcmp(sv.active_owner, "_stock") == 0) {
+                    want_save_restore = false;
+                }
+            }
+            if (want_save_restore) {
                 snprintf(status, sizeof(status), "Restoring _stock save for %s...", h->title_id_str);
                 vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
-                if (!vesper_save_swap_profile(&sv, h->title_id, h->title_id_str, "_stock", err, sizeof(err))) {
+                if (!vesper_save_swap_profile(&sv, vesper_console_app_tid(cc, h->title_id), h->title_id_str, "_stock", err, sizeof(err))) {
                     snprintf(status, sizeof(status), "Restore _stock save failed: %.150s ([-] to bypass)", err);
                     kind = TOAST_ERR;
                     dirty = true;
@@ -649,7 +748,7 @@ int main(int argc, char** argv) {
                 }
             } else if (kh.has_native_lfs) {
                 if (vesper_kaihen_lfs_deactivate_gen(h->is_switch1, err, sizeof(err))) {
-                    vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str);
+                    vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str, cc->selected_s2e_str);
                     if (host_idx >= cat->host_count) host_idx = 0;
                     if (cat->host_count > 0 && prof_idx >= cat->hosts[host_idx].profile_count) prof_idx = 0;
                     snprintf(status, sizeof(status),
@@ -666,7 +765,7 @@ int main(int argc, char** argv) {
                 if (rc == 0) {
                     snprintf(status, sizeof(status), "Unstaged SD profile for %s.", h->title_id_str);
                     kind = TOAST_INFO;
-                    vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str);
+                    vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str, cc->selected_s2e_str);
                 } else {
                     snprintf(status, sizeof(status), "Unstage failed: %.200s", err);
                     kind = TOAST_ERR;
