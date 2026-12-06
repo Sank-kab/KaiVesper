@@ -2,6 +2,13 @@
 
 **Native Switch 2 hbmenu application (`kaivesper.nro`) for `kaiHEN 20261201.1+` Built-in LayeredFS & legacy patched `kaiHEN`** — by **sank-kab** *(v0.6.0-beta)*
 
+> [!TIP]
+> ### New to KaiVesper? Start Here — Complete Step-by-Step Beginner's Guide!
+> First time setting up `kaiHEN`, **KaiVesper-Prep**, Hosts (`SW1` / `SW2` / `S2E`), **SD Direct Saves**, Mods, or USB MTP?
+> 👉 **[Read GUIDE.md — Complete Beginner's Tutorial](GUIDE.md)**
+
+---
+
 > [!CAUTION]
 > ### Anti-Piracy & Legal Disclaimer
 > **KaiVesper does NOT support, facilitate, or condone software piracy.**
