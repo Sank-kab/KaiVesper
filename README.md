@@ -21,10 +21,7 @@
 
 > [!IMPORTANT]
 > ### Upgrading to `v0.6.0-beta` (`kaiHEN 20261201.1+` + Service Stand-in + SD Direct Saves + Switch 2 Edition)
-> If you are upgrading from `v0.5.x` or `v0.3.x`, please follow these two quick steps:
-> 1. **Re-patch existing SD games** in **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-Prep)** using 1-click **`Patch Existing SD Games`** (MicroSD reader or Switch 2 USB / OunceMTP). This pre-bakes `FinishStartupLogo` (including dynamic NRO-loading games), `MountTemporaryStorage -> RamDisk`, `MountCacheStorage -> RamDisk`, and BTI-safe `ProfanityFilter` bypass directly into `exefs/sdk` without touching `romfs.bin`.
-> 2. **Update `kaiHEN` to our patched `20261201.1` build:** rebuild it in KaiVesper-Prep (**`Patch & Build kaiHEN 20261201.1`**) to get the expanded **`exefs/meta.bin` auto-merge** (`RemoteMemorySize`, `SystemResourceSize`, `MainThreadStackSize`, `EnableAliasRegionExtraSize`, and 32-bit SW1 flags) + **`DirectRomfs`** + **PR #47 Switch 1 / S2E R-launch fix** (works with both **SmileBASIC** and **Civ VII Semi-Untethered**). Reboot your Switch 2 once if an older `kaiHEN` ran since last boot.
-> 3. **Legacy saves migrate automatically:** when **SD Direct Saves** is enabled (default), existing saves in `sdmc:/vesper/saves/` are automatically copied to `sdmc:/vesper/sd_saves/<game>/<uid>/` on first launch without touching your Host's NAND save!
+> Coming from `v0.5.x`, `v0.4.x`, or `v0.3.x`? Your existing games and saves are preserved — follow the 6-step guide in **[How to Upgrade from Older Versions](#how-to-upgrade-from-older-versions-v05x--v04x--v03x)** below before launching games.
 
 ---
 
@@ -67,6 +64,31 @@ Pairs seamlessly with **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-P
 
 ---
 
+## How to Upgrade from Older Versions (`v0.5.x` / `v0.4.x` / `v0.3.x`)
+
+Follow these steps in order for a smooth upgrade (your existing games and saves are preserved):
+
+1. **(Optional safety step) Back up your saves:**
+   - In **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-Prep)**, click **`Backup Saves`** in the top bar (works over MicroSD reader or USB MTP) to keep a copy of `sdmc:/vesper/saves/` on your PC.
+2. **Update KaiVesper-Prep (Windows) & `kaivesper.nro`:**
+   - Download the latest **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-Prep/releases)** (`v0.6.0-beta`).
+   - Copy **`kaivesper.nro`** from the [Releases](../../releases) page to `SD:/switch/kaivesper.nro` (or click 1-click **`Update kaivesper.nro`** in KaiVesper-Prep's top bar).
+3. **Rebuild patched `kaiHEN 20261201.1` (recommended):**
+   - Open KaiVesper-Prep → **`kaiHEN (Patch & Launch)`** tab and click **`Patch & Build kaiHEN 20261201.1 (LFS + meta.bin + Civ)`** so you get the updated `meta.bin` auto-merge (`RemoteMemorySize`, `SystemResourceSize`, `MainThreadStackSize`, `EnableAliasRegionExtraSize`, and 32-bit SW1 flags).
+   - If you use **Civ VII (Semi-Untethered)**, click **`Install kaiHEN to SD`** to update the files on your microSD.
+   - **Reboot your Switch 2 once** before launching the new `kaiHEN` if an older `kaiHEN` was running since last boot.
+4. **Re-patch existing SD games (1-click, fast, does NOT touch `romfs.bin`):**
+   - In KaiVesper-Prep, select your **MicroSD drive** (or your Switch 2 connected over USB **OunceMTP / `kai-mtp`**) and click **`Patch Existing SD Games`**.
+   - This updates `exefs/sdk` in place with `MountCacheStorage -> RamDisk`, BTI-safe `ProfanityFilter(ngc-bypass)`, and dynamic NRO `FinishStartupLogo` patches, and refreshes `meta.bin` / `vesper.info`.
+5. **Check your Hosts in KaiVesper (`SW1` / `SW2` / `S2E`):**
+   - Open **KaiVesper** on Switch 2 → **`Hosts`** tab (`[R]`).
+   - Make sure you have a **native `SW2` Host** selected for standard Switch 2 games, an **`S2E` Host** selected if you run Switch 2 Edition profiles, and an **`SW1` Host** for Switch 1 games. *(If you previously had an S2E title saved in the `SW2` slot, KaiVesper automatically moves it into the `S2E` slot.)*
+6. **Launch your games — legacy saves migrate automatically:**
+   - With **SD Direct Saves** enabled (default), the first time you load an existing game KaiVesper automatically copies your old save from `sdmc:/vesper/saves/` into `sdmc:/vesper/sd_saves/<game>/<uid>/` and safely restores `_stock` on your Host's NAND if an older swap was active.
+   - If you prefer the old NAND save-swap behavior, you can toggle **SD Direct Saves** OFF anytime in **Saves & System**.
+
+---
+
 ## Installation & Quick Start
 
 1. Download **`kaivesper.nro`** from the [Releases](../../releases) page and copy it to:
@@ -74,7 +96,7 @@ Pairs seamlessly with **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-P
    SD:/switch/kaivesper.nro
    ```
 2. Launch **hbmenu** under patched **kaiHEN** and open **KaiVesper**.
-3. Open the **Hosts** tab (`[R]`), highlight an installed Switch 2 (`SW2`) and/or Switch 1 (`SW1`) title marked **`Auto Logo (Best)`**, and press **`[A]`** to set it as your active Host.
+3. Open the **Hosts** tab (`[R]`), highlight an installed Switch 2 (`SW2`), Switch 2 Edition (`S2E`), and/or Switch 1 (`SW1`) title marked **`Best Host`** / **`Auto Logo`**, and press **`[A]`** to set each active Host.
 4. Prepare and copy your unencrypted game profiles onto your microSD card (using **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-Prep)** on Windows, or manually):
    ```text
    SD:/ns2jb-modloader/sw2/<game_name>/
@@ -147,7 +169,7 @@ Open **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-Prep)** → **`kai
 2. Pick your exploit mode right below:
    - **`SmileBASIC (PC / WSL2)`**: click **`Launch kaiHEN (SmileBASIC)`** (auto-updates `ns2jb` and displays the live `V=START(...)` command banner).
    - **`Civilization VII (Semi-Untethered / SD)`**: select your MicroSD drive and click **`Install kaiHEN to SD (Civ VII / Semi-Untethered)`** — installs `/kaihen/bootstrap.bin`, `/kaihen/bin/bootstrap.bin`, `/kaihen/bin/*`, `/kaihen/lib/*`, `system.json`, `/hbmenu.nro`, and `/kaihen/civswitchfs-skipcheck` (compatible with both `CivSwitchFS-kaiHEN` v1.1/v4/v5/v6 and `Civ-Autoloader`!).
-3. If upgrading from `v0.3.x`, run 1-click **`Patch Existing SD Games`** in KaiVesper-Prep so `FinishStartupLogo` and `MountTemporaryStorage -> RamDisk` are pre-baked directly into `exefs/sdk`.
+3. If upgrading from `v0.5.x` or `v0.3.x`, run 1-click **`Patch Existing SD Games`** in KaiVesper-Prep so `FinishStartupLogo` (including dynamic NRO titles), `MountTemporaryStorage -> RamDisk`, `MountCacheStorage -> RamDisk`, and `ProfanityFilter` bypass are pre-baked directly into `exefs/sdk`.
 
 ### Option B — Manual CLI Build (Linux / macOS / WSL)
 
