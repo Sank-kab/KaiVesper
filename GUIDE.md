@@ -76,7 +76,7 @@ Open **Tab 3 — `kaiHEN (Patch & Launch)`** inside KaiVesper-Prep.
 
 ### 2B. Install `kaivesper.nro` onto your MicroSD
 1. Insert your Switch 2 microSD card into your PC (or connect Switch 2 via USB running OunceMTP / `kai-mtp`).
-2. Select it in the **MicroSD Drive** dropdown (click **`↻`** if you just plugged it in).
+2. In **Tab 1 — `Extract .nup`** (or under **Civ VII** in Tab 3), select your card in the **MicroSD Drive** dropdown (click **`↻`** if you just plugged it in).
 3. Click **`Update kaivesper.nro`** in the top bar.
    - This downloads the latest official `kaivesper.nro` directly into `SD:/switch/kaivesper.nro`.
 
@@ -86,14 +86,14 @@ Open **Tab 3 — `kaiHEN (Patch & Launch)`** inside KaiVesper-Prep.
 1. Select **`Civilization VII (Semi-Untethered / SD)`**.
 2. Choose your MicroSD drive and click **`Install kaiHEN to SD (Civ VII / Semi-Untethered)`**.
    - This safely installs `/kaihen/bootstrap.bin`, `/kaihen/bin/*`, `/kaihen/lib/*`, `system.json`, `/hbmenu.nro`, and `/kaihen/civswitchfs-skipcheck` without overwriting your existing `kaihen.ini`, `plugins/`, or `contents/`.
-3. Done! Next time you boot your Switch 2, just trigger your Civ VII exploit — no PC needed.
+3. Make sure the `Civ-Autoloader` / `CivSwitchFS-kaiHEN` exploit save is installed in Civilization VII on your console, then eject your microSD, **reboot Switch 2 once**, and launch **Civilization VII** — no PC needed at boot!
 
 #### Option B — SmileBASIC (PC / WSL2)
 1. Select **`SmileBASIC (PC / WSL2)`**.
 2. Pick your real **PC LAN IP** (e.g. `192.168.x.x` — avoid virtual VPN/WSL adapters).
 3. Click **`Launch kaiHEN (SmileBASIC)`**.
 4. On your Switch 2 (same Wi-Fi network), open **SmileBASIC** in **Direct Mode** and type the `V=START(...)` command shown in the highlighted banner.
-5. Wait until the indicator turns green (**`kaiHEN Active!`**).
+5. Wait until the indicator turns green (**`kaiHEN Active!`**), then close SmileBASIC and launch a Switch 2 game while holding **`R`** *(2nd launch opens **hbmenu → KaiVesper**)*.
 
 > [!TIP]
 > If you previously ran an older version of `kaiHEN` since your last reboot, **restart your Switch 2 once** before launching the new `kaiHEN 20261201.1`.
@@ -105,16 +105,16 @@ Open **Tab 3 — `kaiHEN (Patch & Launch)`** inside KaiVesper-Prep.
 Insert your microSD card into your PC's card reader (recommended for fast multi-GB transfers; USB MTP is best for quick patching/updates, not multi-GB `romfs.bin` copies).
 
 ### Option A — From an unencrypted `.nup` package (Tab 1)
-1. Open **Tab 1 — `Extract .nup to MicroSD`**.
+1. Open **Tab 1 — `Extract .nup`**.
 2. Click **`Browse...`** and pick your `.nup` file.
-3. Confirm the **Profile Name** (letters, numbers, dots, hyphens, underscores only — auto-filled for you).
+3. Confirm the **Profile folder name** (letters, numbers, dots, hyphens, underscores only — auto-filled for you).
 4. Pick your **MicroSD Drive** (or a local PC folder if you want to copy later).
-5. Leave **`Auto-patch SDK`** checked (recommended!).
+5. Leave **`Auto-patch SDK compatibility`** checked (recommended!).
 6. Click **`Extract & Place on SD`**.
    - KaiVesper-Prep automatically detects `SW1` / `SW2` / `S2E`, copies clean `exefs/` (skipping `main.npdm` while exporting `meta.bin`), pre-bakes universal SDK patches (`FinishStartupLogo`, `MountTemporaryStorage`, `MountCacheStorage`, `ProfanityFilter`), exports `icon.jpg` + `vesper.info`, extracts any bundled Upgrade Pack / DLC into `aoc_XXX.romfs.bin`, and packs `romfs.bin` directly onto your microSD!
 
 ### Option B — From unencrypted `exefs/` + `romfs/` folders (Tab 2)
-1. Open **Tab 2 — `Install Unencrypted ExeFS + RomFS`**.
+1. Open **Tab 2 — `ExeFS + RomFS (SW1 / SW2)`**.
 2. Click **`Pick Folder...`** and select the game's parent folder.
    - KaiVesper-Prep automatically detects:
      - Standard layout (`exefs/` + `romfs/` or `romfs.bin`),
@@ -196,7 +196,7 @@ Safely eject the microSD card and put it back into your Switch 2.
 - Open **`Saves & System`** (`[R]` twice) to see two key toggles:
   - **`Service Stand-in (SAC+AOC)`** — keep **ON** for maximum compatibility and virtual AOC/DLC mounting.
   - **`SD Direct Saves (No Swap)`** — keep **ON** so all saves stay isolated in `SD:/vesper/sd_saves/<game>/<uid>/` without ever touching your Host's NAND save.
-- Want to back up your saves to PC? Click **`Backup Saves`** in KaiVesper-Prep's top bar (works over MicroSD reader or USB MTP).
+- Want to back up your saves to PC? Click **`Backup Saves`** in KaiVesper-Prep's top bar (copies both `SD:/vesper/sd_saves/` and legacy `SD:/vesper/saves/` over MicroSD reader or USB MTP).
 
 ### Enabling / Disabling Mods & Cheats (`.ips`, `.ips32`, `.pchtxt`)
 - Drop any `.ips`, `.ips32`, or IPSwitch `.pchtxt` mod files into `SD:/ns2jb-modloader/<sw2|sw1>/<game>/exefs_patches/`.
