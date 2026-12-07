@@ -337,12 +337,24 @@ int main(int argc, char** argv) {
         } else if (tab == TAB_SYSTEM && (kDown & HidNpadButton_A)) {
             char err[200] = {0};
             if (kh.sys_sel == 0) {
-                kh.opts.standin_enabled = !kh.opts.standin_enabled;
+                if (kh.opts.standin_enabled && !kh.opts.standin_debug) {
+                    kh.opts.standin_debug = true;
+                } else if (kh.opts.standin_enabled && kh.opts.standin_debug) {
+                    kh.opts.standin_enabled = false;
+                    kh.opts.standin_debug = false;
+                } else {
+                    kh.opts.standin_enabled = true;
+                    kh.opts.standin_debug = false;
+                }
                 vesper_options_save(&kh.opts);
                 opts_dirty = true;
-                snprintf(status, sizeof(status), "Service Stand-in (SAC+AOC): %s  (re-select active game with [A] to apply)",
-                         kh.opts.standin_enabled ? "ON" : "OFF");
-                kind = kh.opts.standin_enabled ? TOAST_OK : TOAST_WARN;
+                snprintf(status, sizeof(status),
+                         !kh.opts.standin_enabled
+                             ? "Service Stand-in (SAC+AOC): OFF  (re-select active game with [A] to apply)"
+                             : (kh.opts.standin_debug
+                                    ? "Service Stand-in: ON + Debug Log (/vesper/standin.log) — re-select game with [A]"
+                                    : "Service Stand-in (SAC+AOC): ON  (re-select active game with [A] to apply)"));
+                kind = !kh.opts.standin_enabled ? TOAST_WARN : (kh.opts.standin_debug ? TOAST_INFO : TOAST_OK);
             } else if (kh.sys_sel == 1) {
                 kh.opts.sd_saves_enabled = !kh.opts.sd_saves_enabled;
                 if (kh.opts.sd_saves_enabled) kh.opts.standin_enabled = true;
@@ -648,7 +660,8 @@ int main(int argc, char** argv) {
                     VesperStandinOpts sopts = {
                         .enable_standin = use_standin,
                         .enable_sd_saves = use_sd_saves,
-                        .enable_aoc = use_standin
+                        .enable_aoc = use_standin,
+                        .enable_debug_log = use_standin && kh.opts.standin_debug
                     };
                     char saved_tid[17], saved_name[VESPER_MAX_NAME], disp_name[VESPER_MAX_NAME];
                     bool saved_sw1 = h->is_switch1;

@@ -41,6 +41,13 @@ typedef struct {
     char p0_romfs[128];
 } StandinAocBlob;
 
+typedef struct {
+    char magic[16];     /* "NX2STANDIN-DBG1" */
+    uint32_t debug_log;
+    uint32_t reserved;
+    char log_path[128];
+} StandinDebugBlob;
+
 static bool path_exists(const char* p) {
     struct stat st;
     return stat(p, &st) == 0;
@@ -361,6 +368,19 @@ static bool inject_standin_module(const char* fid, uint64_t host_tid,
                 blob.active = 1;
                 memcpy(aoc_p, &blob, sizeof(blob));
             }
+        }
+    }
+
+    /* Patch NX2STANDIN-DBG1 for optional runtime diagnostic logging (sdmc:/vesper/standin.log) */
+    {
+        uint8_t* dbg_p = find_blob_magic(buf, sz, "NX2STANDIN-DBG1", 16);
+        if (dbg_p && (size_t)(dbg_p - buf) + sizeof(StandinDebugBlob) <= sz) {
+            StandinDebugBlob blob;
+            memcpy(&blob, dbg_p, sizeof(blob));
+            blob.debug_log = opts->enable_debug_log ? 1u : 0u;
+            memset(blob.log_path, 0, sizeof(blob.log_path));
+            snprintf(blob.log_path, sizeof(blob.log_path), "/vesper/standin.log");
+            memcpy(dbg_p, &blob, sizeof(blob));
         }
     }
 
@@ -889,9 +909,10 @@ bool vesper_kaihen_ini_save(const VesperKaihenIni* cfg) {
 
 void vesper_options_load(VesperOptions* out) {
     if (!out) return;
-    /* Experimental build defaults: Stand-in + SD Direct Saves ON */
+    /* Defaults: Stand-in + SD Direct Saves ON, Debug Log OFF (zero overhead) */
     out->standin_enabled = true;
     out->sd_saves_enabled = true;
+    out->standin_debug = false;
     FILE* f = fopen(VESPER_OPT_PATH, "r");
     if (!f) return;
     char line[128];
@@ -906,6 +927,8 @@ void vesper_options_load(VesperOptions* out) {
             out->standin_enabled = (strcmp(v, "1") == 0 || str_contains_ci(v, "true"));
         } else if (strcmp(k, "sd_saves") == 0) {
             out->sd_saves_enabled = (strcmp(v, "1") == 0 || str_contains_ci(v, "true"));
+        } else if (strcmp(k, "standin_debug") == 0) {
+            out->standin_debug = (strcmp(v, "1") == 0 || str_contains_ci(v, "true"));
         }
     }
     fclose(f);
@@ -916,9 +939,10 @@ bool vesper_options_save(const VesperOptions* cfg) {
     mkdir_p(VESPER_CFG_DIR);
     FILE* f = fopen(VESPER_OPT_PATH, "w");
     if (!f) return false;
-    fprintf(f, "standin=%d\nsd_saves=%d\n",
+    fprintf(f, "standin=%d\nsd_saves=%d\nstandin_debug=%d\n",
             cfg->standin_enabled ? 1 : 0,
-            cfg->sd_saves_enabled ? 1 : 0);
+            cfg->sd_saves_enabled ? 1 : 0,
+            cfg->standin_debug ? 1 : 0);
     fclose(f);
     return true;
 }

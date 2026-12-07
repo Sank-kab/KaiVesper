@@ -38,7 +38,7 @@ $(BUILD)/$(TARGET).elf: $(OBJS)
 	$(PREFIX)gcc $(LDFLAGS) $^ $(LIBS) -o $@
 
 $(BUILD)/$(TARGET).nacp: Makefile | $(BUILD)
-	$(DEVKITPRO)/tools/bin/nacptool --create "KaiVesper" "sank-kab" "0.6.0-beta" $@
+	$(DEVKITPRO)/tools/bin/nacptool --create "KaiVesper" "sank-kab" "0.6.1-beta" $@
 
 $(TARGET).nro: $(BUILD)/$(TARGET).elf $(BUILD)/$(TARGET).nacp icon.jpg
 	$(DEVKITPRO)/tools/bin/elf2nro $< $@ --nacp=$(BUILD)/$(TARGET).nacp --icon=icon.jpg

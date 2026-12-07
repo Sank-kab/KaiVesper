@@ -194,7 +194,7 @@ Safely eject the microSD card and put it back into your Switch 2.
 
 ### SD Direct Saves (Default ON)
 - Open **`Saves & System`** (`[R]` twice) to see two key toggles:
-  - **`Service Stand-in (SAC+AOC)`** — keep **ON** for maximum compatibility and virtual AOC/DLC mounting.
+  - **`Service Stand-in (SAC+AOC)`** — cycles **`ON`** (green, recommended default with zero overhead) → **`ON + Log`** (cyan, writes flush-immediate diagnostics to `SD:/vesper/standin.log` for troubleshooting) → **`OFF`** (amber). Keep **ON** for maximum compatibility and virtual AOC/DLC mounting.
   - **`SD Direct Saves (No Swap)`** — keep **ON** so all saves stay isolated in `SD:/vesper/sd_saves/<game>/<uid>/` without ever touching your Host's NAND save.
 - Want to back up your saves to PC? Click **`Backup Saves`** in KaiVesper-Prep's top bar (copies both `SD:/vesper/sd_saves/` and legacy `SD:/vesper/saves/` over MicroSD reader or USB MTP).
 
@@ -241,4 +241,4 @@ Safely eject the microSD card and put it back into your Switch 2.
 - **SmileBASIC `Launch kaiHEN` won't connect from Switch 2:**
   - Confirm Switch 2 and PC are on the same Wi-Fi/LAN, pick your real `192.168.x.x` IP in KaiVesper-Prep, allow Node.js through Windows Firewall on Private networks, and if using WSL2 add `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig` (then run `wsl --shutdown`).
 - **Where are diagnostic logs saved?**
-  - MicroSD root: `vesper-install.log`, `vesper-hosts.log`, `vesper-save.log`, and `SD:/kaihen/layeredfs/status.txt` (plus `SD:/vesper/standin.log` when debugging Stand-in).
+  - MicroSD root: `vesper-install.log`, `vesper-hosts.log`, `vesper-save.log`, and `SD:/kaihen/layeredfs/status.txt` (plus `SD:/vesper/standin.log` when **`Service Stand-in`** is set to **`ON + Log`** in **Saves & System**).

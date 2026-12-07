@@ -815,10 +815,11 @@ static void render_saves_view(uint32_t* fb, uint32_t sp,
     uint32_t vcol[8];
 
     bool si_en = (!kh || kh->opts.standin_enabled);
+    bool si_dbg = (si_en && kh && kh->opts.standin_debug);
     bool sd_en = (si_en && (!kh || kh->opts.sd_saves_enabled));
 
-    snprintf(vals[0], sizeof(vals[0]), "%s", si_en ? "ON" : "OFF");
-    vcol[0] = si_en ? COL_GREEN : COL_AMBER;
+    snprintf(vals[0], sizeof(vals[0]), "%s", !si_en ? "OFF" : (si_dbg ? "ON + Log" : "ON"));
+    vcol[0] = !si_en ? COL_AMBER : (si_dbg ? COL_CYAN : COL_GREEN);
 
     snprintf(vals[1], sizeof(vals[1]), "%s", !si_en ? "Need Stand-in" : (sd_en ? "ON (SD)" : "OFF (NAND)"));
     vcol[1] = sd_en ? COL_CYAN : COL_AMBER;

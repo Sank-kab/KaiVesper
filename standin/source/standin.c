@@ -39,6 +39,20 @@ extern void nnSmFinalize(void) __asm__("_ZN2nn2sm8FinalizeEv")
     __attribute__((weak));
 extern Result nnSmGetServiceHandle(Handle* out, const char* name, size_t length)
     __asm__("_ZN2nn2sm16GetServiceHandleEPNS_3svc6HandleEPKcm") __attribute__((weak));
+extern void nnOsSetUserExceptionHandler(void (*handler)(void*), void* stack, size_t stack_size, void* exc_info)
+    __asm__("_ZN2nn2os23SetUserExceptionHandlerEPFvPNS0_17UserExceptionInfoEEPvmS2_") __attribute__((weak));
+extern void nnOsSetSdkUserExceptionHandler(int (*handler)(void*), void* stack, size_t stack_size, void* exc_info)
+    __asm__("_ZN2nn2os26SetSdkUserExceptionHandlerEPFbPNS0_17UserExceptionInfoEEPvmS2_") __attribute__((weak));
+extern void nnOsEnableUserExceptionHandlerOnDebugging(int enable)
+    __asm__("_ZN2nn2os37EnableUserExceptionHandlerOnDebuggingEb") __attribute__((weak));
+extern void nnDiagInitAbortObserverHolder(void* holder, void (*obs)(const void*))
+    __asm__("_ZN2nn4diag29InitializeAbortObserverHolderEPNS0_19AbortObserverHolderEPFvRKNS0_9AbortInfoEE") __attribute__((weak));
+extern void nnDiagRegisterAbortObserver(void* holder)
+    __asm__("_ZN2nn4diag21RegisterAbortObserverEPNS0_19AbortObserverHolderE") __attribute__((weak));
+extern void nnDiagInitSdkAbortObserverHolder(void* holder, void (*obs)(const void*))
+    __asm__("_ZN2nn4diag32InitializeSdkAbortObserverHolderEPNS0_22SdkAbortObserverHolderEPFvRKNS0_12SdkAbortInfoEE") __attribute__((weak));
+extern void nnDiagRegisterSdkAbortObserver(void* holder)
+    __asm__("_ZN2nn4diag24RegisterSdkAbortObserverEPNS0_22SdkAbortObserverHolderE") __attribute__((weak));
 
 // hooks.s
 extern void standinEntry16(void);
@@ -47,8 +61,34 @@ extern void standinEntry17(void);
 extern void standinEntry18(void);
 extern void standinEntry21(void);
 extern void standinEntry22(void);
+extern void standinEntry26(void);
+extern void standinEntry07(void);
+extern void standinEntry01(void);
+extern void standinEntry1F(void);
+extern void standinEntryBrk(void);
 extern u32 standinTrampolines[];
-#define MAX_SITES 64
+#define MAX_SITES 128
+
+/// Optional runtime diagnostics configuration, patched in the uncompressed
+/// data segment by KaiVesper when "Stand-in Debug Log" is enabled.
+__attribute__((used, visibility("hidden"))) volatile struct {
+    char magic[16];
+    u32 debug_log;     /* 0 = fatal install() fail only, 1 = full SM 0x1015 + IPC trace */
+    u32 reserved;
+    char log_path[128];
+} standinDebug = {"NX2STANDIN-DBG1", 0, 0, "/vesper/standin.log"};
+
+static u32 dbgPutHex(char* dst, u32 pos, u32 cap, u32 v);
+static void dbgLogSm(const char* tag, const char* name, const char* extra);
+static void dbgLogIpc(const char* svc, u32 cmd, int domain, int first, u32 result);
+static void dbgTrackHandle(u32 h, const char* name);
+static void dbgLogHostErr(u32 h, u32 cmd, u32 rc);
+static void dbgLogSvcErr(const char* tag, u32 h, u32 cmd, u32 rc);
+static void dbgLogBreak(const u64* r);
+static void dbgLogAbortBrk(const u64* r);
+static void dbgLogExit(const u64* r);
+static void dbgLogPort(const char* name, u32 rc);
+static void dbgInstallHandlersOnce(void);
 
 /// The services the game's description lets it open, written into this
 /// module's file by the tool that installs it (its data segment is stored
@@ -90,7 +130,7 @@ static int same8(const char* a, const volatile char* b) {
 
 /// A handle of the module's: a bit set that no kernel handle has.
 #define STOOD_HANDLE(h) (((u32)(h) & 0xF0000000u) == 0x40000000u)
-#define STOOD 24
+#define STOOD 64
 static struct {
     char name[9];
     u8 calls[256];  // answers to each command (its low byte), see standinAnswer
@@ -136,9 +176,11 @@ static u32 shortResult(const u8* m) {
 }
 
 /// The services no stand-in is of use for: with nothing behind them there is
-/// no picture, no pad, no file.
+/// no picture, no pad, no file. Non-core Switch 2 audio services (auddmg:u,
+/// audsmx:u) are intentionally NOT excluded so they can be stood in for.
 static int neverStood(const char* n) {
-    static const char* const core[] = {"nv", "vi:", "dispdrv", "gsv", "hid", "fsp", "applet", "aud",
+    static const char* const core[] = {"nv", "vi:", "dispdrv", "gsv", "hid", "fsp", "applet",
+                                       "audout", "audren", "audin", "aud:u", "audctl",
                                        "ldr", "sm:", "lm", "apm", "set", "time", "pl:", "ro:", "pm:"};
     for (u32 k = 0; k < sizeof core / sizeof *core; k++)
         if (starts(n, core[k])) return 1;
@@ -176,7 +218,7 @@ static int otherFormLikely(const char* name) {
     const char* suffix = name + stem;
     return !__builtin_strcmp(suffix, ":a") || !__builtin_strcmp(suffix, ":s") ||
            !__builtin_strcmp(suffix, ":sys") || !__builtin_strcmp(suffix, ":m") ||
-           !__builtin_strcmp(suffix, ":r");
+           !__builtin_strcmp(suffix, ":r") || !__builtin_strcmp(suffix, ":e");
 }
 
 /// What such a service says when it has nothing, where "done" is wrong:
@@ -185,10 +227,129 @@ static u32 stoodResult(const char* service, int first, u32 in_bytes, int reads) 
     if (starts(service, "bcat") && !first && in_bytes >= 0x40 && !reads) return 0x147a;
     return 0;
 }
+/// Probes sm: directly (raw svcSendSyncRequest, preserving TLS) to check whether
+/// the running Host allows any lower-privilege alternative form (e.g. nifm:u for
+/// nifm:a). If found, closes the temporary handle and returns 1 so the SDK falls
+/// back to the real Host service instead of getting a stand-in.
+__attribute__((noinline)) static int hostHasAltForm(u32 sm_h, int is_tipc, const char* name, char out_alt[9]) {
+    out_alt[0] = 0;
+    u32 stem = 0;
+    while (stem < 8 && name[stem] && name[stem] != ':') stem++;
+    if (!stem) return 0;
+    static const char* const alts[] = {"", ":u", ":user", ":app", ":u0"};
+    u8* t = tls();
+    u8 saved_tls[0x100];
+    for (u32 k = 0; k < 0x100; k++) saved_tls[k] = t[k];
+    int found = 0;
+    for (u32 a = 0; a < sizeof alts / sizeof *alts && !found; a++) {
+        char cand[9] = {0};
+        u32 n = 0;
+        for (; n < stem; n++) cand[n] = name[n];
+        for (const char* e = alts[a]; *e && n < 9; e++) cand[n++] = *e;
+        if (n > 8 || same8(cand, name)) continue;
+        zero(t, 0x100);
+        if (is_tipc) {
+            put32(t, 17);          // TIPC GetServiceHandle
+            put32(t + 4, 2);       // 2 data words (8-byte name)
+            for (u32 k = 0; k < 8; k++) t[8 + k] = (u8)cand[k];
+        } else {
+            put32(t, 4);           // CMIF Request
+            put32(t + 4, 10);      // 4 pad + 4 SFCI hdr + 2 name words
+            put32(t + 16, 0x49434653u);
+            put32(t + 24, 1);      // GetServiceHandle
+            for (u32 k = 0; k < 8; k++) t[32 + k] = (u8)cand[k];
+        }
+        if (svcSendSyncRequest(sm_h) == 0) {
+            const u8* ans = is_tipc ? 0 : payload(t, "SFCO");
+            const u32 said = is_tipc ? shortResult(t) : (ans ? rd32(ans + 8) : 1u);
+            if (!said) {
+                if (rd32(t + 4) >> 31) {
+                    const u32 d = rd32(t + 8);
+                    const u32 off = 12 + ((d & 1) ? 8 : 0) + 4 * ((d >> 1) & 15);
+                    if (((d >> 5) & 15) >= 1 && off + 4 <= 0x100) svcCloseHandle(rd32(t + off));
+                }
+                for (u32 k = 0; k < 9; k++) out_alt[k] = cand[k];
+                found = 1;
+            }
+        }
+    }
+    for (u32 k = 0; k < 0x100; k++) t[k] = saved_tls[k];
+    return found;
+}
+
+/// Builds a valid 0x58-byte nn::mii::CharInfo (passes nn::mii::CharInfo::Verify)
+/// for IDatabaseService::BuildRandom (cmd 6) and BuildDefault (cmd 7).
+static void miiMakeValidCharInfo(u8 out[0x58]) {
+    static u32 seq;
+    const u32 id = __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED) + 1;
+    zero(out, 0x58);
+    /* Valid non-zero RFC-4122 UUIDv4 create_id (0x00..0x0F) */
+    put32(out + 0x00, 0x4B560000u | (id & 0xFFFFu));
+    put32(out + 0x04, 0x40001337u | ((id >> 16) & 0xFFFFu));
+    put32(out + 0x08, 0x80005EEDu ^ (id * 2654435761u));
+    put32(out + 0x0C, 0x2026A5A5u + id);
+    /* UTF-16LE nickname "Mii" (0x10..0x25) */
+    out[0x10] = 'M'; out[0x12] = 'i'; out[0x14] = 'i';
+    out[0x26] = 0;            /* font_region = Standard */
+    out[0x27] = (u8)(id % 12);/* favorite_color (0..11) */
+    out[0x28] = (u8)(id & 1); /* gender (0=Male, 1=Female) */
+    out[0x29] = 64;           /* height (0..127) */
+    out[0x2A] = 64;           /* build (0..127) */
+    out[0x2B] = 0;            /* type (0=Normal) */
+    out[0x2C] = 0;            /* region_move */
+    out[0x2D] = 0;            /* faceline_type (0..11) */
+    out[0x2E] = (u8)(id % 6); /* faceline_color (0..9) */
+    out[0x2F] = 0;            /* faceline_wrinkle */
+    out[0x30] = 0;            /* faceline_make */
+    out[0x31] = 33;           /* hair_type */
+    out[0x32] = 8;            /* hair_color (standard black) */
+    out[0x33] = 0;            /* hair_flip */
+    out[0x34] = 2;            /* eye_type */
+    out[0x35] = 8;            /* eye_color */
+    out[0x36] = 4;            /* eye_scale (0..7) */
+    out[0x37] = 3;            /* eye_aspect (0..6) */
+    out[0x38] = 4;            /* eye_rotate (0..7) */
+    out[0x39] = 2;            /* eye_x (0..12) */
+    out[0x3A] = 12;           /* eye_y (0..18) */
+    out[0x3B] = 6;            /* eyebrow_type */
+    out[0x3C] = 8;            /* eyebrow_color */
+    out[0x3D] = 4;            /* eyebrow_scale (0..8) */
+    out[0x3E] = 3;            /* eyebrow_aspect (0..6) */
+    out[0x3F] = 6;            /* eyebrow_rotate (0..11) */
+    out[0x40] = 2;            /* eyebrow_x (0..12) */
+    out[0x41] = 10;           /* eyebrow_y (3..18) */
+    out[0x42] = 1;            /* nose_type */
+    out[0x43] = 4;            /* nose_scale (0..8) */
+    out[0x44] = 9;            /* nose_y (0..18) */
+    out[0x45] = 23;           /* mouth_type */
+    out[0x46] = 19;           /* mouth_color */
+    out[0x47] = 4;            /* mouth_scale (0..8) */
+    out[0x48] = 3;            /* mouth_aspect (0..6) */
+    out[0x49] = 13;           /* mouth_y (0..18) */
+    out[0x4A] = 8;            /* beard_color */
+    out[0x4B] = 0;            /* beard_type */
+    out[0x4C] = 0;            /* mustache_type */
+    out[0x4D] = 4;            /* mustache_scale (0..8) */
+    out[0x4E] = 10;           /* mustache_y (0..16) */
+    out[0x4F] = 0;            /* glass_type */
+    out[0x50] = 8;            /* glass_color */
+    out[0x51] = 4;            /* glass_scale (0..7) */
+    out[0x52] = 10;           /* glass_y (0..20) */
+    out[0x53] = 0;            /* mole_type */
+    out[0x54] = 4;            /* mole_scale (0..8) */
+    out[0x55] = 2;            /* mole_x (0..16) */
+    out[0x56] = 20;           /* mole_y (0..30) */
+    out[0x57] = 0;
+}
+
 /// Services that answer numbers and never objects: sockets (the network is
-/// down, except what needs none), name lookups (no such host), nsd.
-static int stoodPlain(const char* service, u32 cmd, u32* out0, u32* out1) {
+/// down, except what needs none), name lookups (no such host), nsd, mii: child DB.
+static int stoodPlain(const char* service, int first, u32 cmd, u32* out0, u32* out1) {
     *out0 = *out1 = 0;
+    if (starts(service, "mii:") && !first) {
+        if (cmd == 19) *out0 = 1;  // GetInterfaceVersion
+        return 1;                  // IsUpdated/IsFullDatabase/GetCount/Get/BuildRandom/BuildDefault/SetInterfaceVersion
+    }
     if (starts(service, "bsd")) {
         static u32 events;
         switch (cmd) {
@@ -226,7 +387,9 @@ static u32 standinAnswer(u8* m, u32 h) {
     const u32 cmd = q ? rd32(q + 8) : tipc ? type - 16 : ~0u;
     if (type == 2 || type == 15) return 0xF601;  // closed
     u32 copy = 0, move = 0, word = 0, object = 0, result = 0, out0 = 0, out1 = 0;
-    const int plain = !control && stoodPlain(service, cmd, &out0, &out1);
+    const u8* dom0 = domain && q && q - m >= 16 ? q - 16 : 0;
+    const int first0 = dom0 ? rd32(dom0 + 4) == 0x100 : kind == 'n';
+    const int plain = !control && stoodPlain(service, first0, cmd, &out0, &out1);
     if (control) {
         if (cmd == 0) word = 0x100, stoodSet(h, 'd', index);
         else if (cmd == 1 || cmd == 2 || cmd == 4) move = stoodHandle();
@@ -235,12 +398,11 @@ static u32 standinAnswer(u8* m, u32 h) {
         u8* calls = &stood[index].calls[cmd & 255];
         const u32 w0 = rd32(m), w1 = rd32(m + 4);
         const int reads = (w0 >> 24 & 15) || (w0 >> 28 & 15) || (w1 >> 10 & 15);
-        const u8* dom = domain && q && q - m >= 16 ? q - 16 : 0;
-        const int first = dom ? rd32(dom + 4) == 0x100 : kind == 'n';
-        const u32 in_bytes = dom ? (u32)dom[2] | (u32)dom[3] << 8
+        const u32 in_bytes = dom0 ? (u32)dom0[2] | (u32)dom0[3] << 8
                            : q ? (w1 & 0x3FF) * 4 - (u32)(q - m - 8)
                            : tipc ? (w1 & 0x3FF) * 4 : 0;
-        result = stoodResult(service, first, in_bytes, reads);
+        result = stoodResult(service, first0, in_bytes, reads);
+        if (standinDebug.debug_log) dbgLogIpc(service, cmd, domain, first0, result);
         if (domain && !reads && !result && !plain)
             object = 0x100 * (2 + (__atomic_fetch_add(&stood_objects, 1, __ATOMIC_RELAXED) & 0x3FFF));
         if (*calls < 4 && !reads && !result && !plain) {
@@ -259,14 +421,20 @@ static u32 standinAnswer(u8* m, u32 h) {
         if (copy) put32(m + o, copy), o += 4;
         if (move) put32(m + o, move), o += 4;
     }
+    const int mii_charinfo = !control && starts(service, "mii:") && !first0 && (cmd == 6 || cmd == 7);
     if (tipc) {
         put32(m + o, result);
         if (plain) put32(m + o + 4, out0), put32(m + o + 8, out1);
     } else {
         u8* d = m + ((o + 15) & ~15u);
         if (domain && !control) put32(d, object ? 1 : 0), d += 16;
-        put32(d, 0x4F434653), put32(d + 8, result), put32(d + 16, control ? word : plain ? out0 : object);
-        if (plain) put32(d + 20, out1);
+        put32(d, 0x4F434653), put32(d + 8, result);
+        if (mii_charinfo) {
+            miiMakeValidCharInfo(d + 16);
+        } else {
+            put32(d + 16, control ? word : plain ? out0 : object);
+            if (plain) put32(d + 20, out1);
+        }
     }
     put32(m + 4, ((copy || move) ? 0x80000000u : 0) | (0xF0 - o) / 4);
     return 0;
@@ -328,10 +496,54 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
         asks = 1;
         for (u32 k = 0; k < 8; k++) name[k] = (char)q[16 + k];
     }
+    const u32 req_cmd = q ? rd32(q + 8) : (type >= 16 ? type - 16 : 0);
     const u32 rc = user_buffer ? svcSendSyncRequestWithUserBuffer(m, size, h) : svcSendSyncRequest(h);
-    if (rc || !asks) return rc;
+    if (rc) {
+        if (standinDebug.debug_log && type != 2 && type != 15) dbgLogSvcErr("SVC_ERR", h, req_cmd, rc);
+        return rc;
+    }
+    int valid_sm_name = 0;
+    if (asks && name[0]) {
+        valid_sm_name = 1;
+        for (u32 k = 0; k < 8; k++) {
+            if (name[k] && (name[k] < 0x20 || name[k] >= 0x7F)) { valid_sm_name = 0; break; }
+            if (!name[k]) {
+                for (u32 j = k + 1; j < 8; j++) if (name[j]) valid_sm_name = 0;
+                break;
+            }
+        }
+    }
+    if (!valid_sm_name) {
+        if (standinDebug.debug_log) {
+            u32 res = 0;
+            if (type == 4 || type == 6) {
+                const u8* ans = payload(m, "SFCO");
+                if (ans) res = rd32(ans + 8);
+            } else if (!q && type >= 16) {
+                res = shortResult(m);
+            }
+            if (res && res != 0x1015) dbgLogHostErr(h, req_cmd, res);
+        }
+        return rc;
+    }
     const u8* answer = payload(m, "SFCO");
     const u32 said = q ? (answer ? rd32(answer + 8) : 0) : shortResult(m);
+    if (standinDebug.debug_log) {
+        if (!said) {
+            dbgInstallHandlersOnce();
+            dbgLogSm("OK", name, 0);
+            if (rd32(m + 4) >> 31) {
+                const u32 d = rd32(m + 8);
+                const u32 off = 12 + ((d & 1) ? 8 : 0) + 4 * ((d >> 1) & 15);
+                if (((d >> 5) & 15) >= 1 && off + 4 <= 0x100) dbgTrackHandle(rd32(m + off), name);
+            }
+        } else if (said != 0x1015) {
+            char hex[16];
+            u32 hp = dbgPutHex(hex, 0, sizeof hex, said);
+            hex[hp] = 0;
+            dbgLogSm("ERR", name, hex);
+        }
+    }
     if (standinAoc.active && same8(name, "aoc:u")) {
         if (!said) {
             /* Extract move handle returned by sm::GetServiceHandle */
@@ -353,7 +565,22 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
     if (said != 0x1015) return rc;
     for (u32 k = 0; k < 8; k++)
         if (name[k] && (name[k] < 0x20 || name[k] >= 0x7F)) return rc;
-    if (!name[0] || neverStood(name) || otherFormLikely(name)) return rc;
+    if (!name[0]) return rc;
+    if (neverStood(name)) {
+        if (standinDebug.debug_log) dbgLogSm("SKIP_CORE", name, 0);
+        return rc;
+    }
+    if (otherFormLikely(name)) {
+        if (standinAllowed.count) {
+            if (standinDebug.debug_log) dbgLogSm("SKIP_SAC", name, 0);
+            return rc;
+        }
+        char alt[9] = {0};
+        if (hostHasAltForm(h, !q, name, alt)) {
+            if (standinDebug.debug_log) dbgLogSm("SKIP_ALT", name, alt);
+            return rc;
+        }
+    }
 
     u32 index = __atomic_load_n(&stood_count, __ATOMIC_RELAXED);
     int claimed = 0;
@@ -363,7 +590,11 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
             break;
         }
     }
-    if (!claimed) return rc;
+    if (!claimed) {
+        if (standinDebug.debug_log) dbgLogSm("SKIP_FULL", name, 0);
+        return rc;
+    }
+    if (standinDebug.debug_log) dbgLogSm("STOOD", name, 0);
     for (u32 k = 0; k < 9; k++) stood[index].name[k] = name[k];
     const u32 mine = stoodHandle();
     stoodSet(mine, 'n', index);
@@ -449,6 +680,488 @@ __attribute__((noinline)) static Result saveMkdir(const char* path) {
     Service sd;
     serviceCreate(&sd, save_sd);
     return serviceDispatch(&sd, 2, .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In}, .buffers = {{p, sizeof p}});
+}
+
+// ---- optional flush-immediate runtime logger (SD:/vesper/standin.log) ------
+static u8 dbg_lock;
+static u8 dbg_ready;
+static u32 dbg_ipc_count;
+static u32 dbg_err_count;
+static char dbg_sm_seen[48][8];
+static u32 dbg_sm_seen_count;
+static struct { u32 h; char name[9]; } dbg_hmap[64];
+static u32 dbg_hmap_pos;
+
+static u32 dbgPutStr(char* dst, u32 pos, u32 cap, const char* s) {
+    for (; s && *s && pos + 1 < cap; s++) dst[pos++] = *s;
+    return pos;
+}
+static u32 dbgPutHex(char* dst, u32 pos, u32 cap, u32 v) {
+    pos = dbgPutStr(dst, pos, cap, "0x");
+    for (int sh = 28; sh >= 0 && pos + 1 < cap; sh -= 4)
+        dst[pos++] = "0123456789abcdef"[(v >> sh) & 15];
+    return pos;
+}
+static u32 dbgPutDec(char* dst, u32 pos, u32 cap, u32 v) {
+    char tmp[12];
+    u32 n = 0;
+    do { tmp[n++] = (char)('0' + (v % 10)); v /= 10; } while (v && n < sizeof tmp);
+    while (n > 0 && pos + 1 < cap) dst[pos++] = tmp[--n];
+    return pos;
+}
+
+__attribute__((noinline)) static void dbgInitFile(void) {
+    if (!save_sd || !standinDebug.log_path[0]) return;
+    char p[0x301];
+    u32 n = 0;
+    for (; standinDebug.log_path[n] && n < 127; n++) p[n] = standinDebug.log_path[n];
+    for (u32 k = n; k < sizeof p; k++) p[k] = 0;
+    /* Ensure parent dir exists */
+    for (u32 k = 1; k < n; k++) {
+        if (p[k] == '/') {
+            p[k] = 0;
+            saveMkdir(p);
+            p[k] = '/';
+        }
+    }
+    Service sd;
+    serviceCreate(&sd, save_sd);
+    const struct { u32 option; u64 size; } make = {0, 0};
+    serviceDispatch(&sd, 1, .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In}, .buffers = {{p, sizeof p}});
+    serviceDispatchIn(&sd, 0, make, .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In}, .buffers = {{p, sizeof p}});
+    dbg_ready = 1;
+}
+
+__attribute__((noinline)) static void dbgAppendRaw(const char* line, u32 len) {
+    if (!dbg_ready || !save_sd || !len) return;
+    for (u32 tries = 0; __atomic_test_and_set(&dbg_lock, __ATOMIC_ACQUIRE); tries++)
+        svcSleepThread(tries < 4 ? 0 : 100000);
+    u8* t = tls();
+    u8 saved_tls[0x100];
+    for (u32 k = 0; k < 0x100; k++) saved_tls[k] = t[k];
+
+    char p[0x301];
+    u32 n = 0;
+    for (; standinDebug.log_path[n] && n < 127; n++) p[n] = standinDebug.log_path[n];
+    for (u32 k = n; k < sizeof p; k++) p[k] = 0;
+    Service sd, file = {0};
+    serviceCreate(&sd, save_sd);
+    const u32 mode = FsOpenMode_Write | FsOpenMode_Append;
+    if (R_SUCCEEDED(serviceDispatchIn(&sd, 8, mode,
+            .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In},
+            .buffers = {{p, sizeof p}}, .out_num_objects = 1, .out_objects = &file))) {
+        s64 off = 0;
+        if (R_SUCCEEDED(serviceDispatchOut(&file, 4, off)) && off >= 0) {
+            const struct { u32 option; u32 pad; s64 offset; u64 size; } wr = {FsWriteOption_Flush, 0, off, len};
+            serviceDispatchIn(&file, 1, wr,
+                .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In | SfBufferAttr_HipcMapTransferAllowsNonSecure},
+                .buffers = {{(void*)line, len}});
+        }
+        serviceClose(&file);
+    }
+    for (u32 k = 0; k < 0x100; k++) t[k] = saved_tls[k];
+    __atomic_clear(&dbg_lock, __ATOMIC_RELEASE);
+}
+
+__attribute__((noinline)) static void dbgLogSm(const char* tag, const char* name, const char* extra) {
+    if (!dbg_ready) return;
+    if (tag[0] == 'O' && tag[1] == 'K') {
+        for (u32 k = 0; k < dbg_sm_seen_count; k++)
+            if (same8(name, dbg_sm_seen[k])) return;
+        if (dbg_sm_seen_count < 48) {
+            for (u32 k = 0; k < 8; k++) dbg_sm_seen[dbg_sm_seen_count][k] = name[k];
+            dbg_sm_seen_count++;
+        }
+    }
+    char buf[96];
+    u32 p = 0;
+    p = dbgPutStr(buf, p, sizeof buf, "SM ");
+    p = dbgPutStr(buf, p, sizeof buf, tag);
+    p = dbgPutStr(buf, p, sizeof buf, " ");
+    p = dbgPutStr(buf, p, sizeof buf, name);
+    if (extra && extra[0]) {
+        p = dbgPutStr(buf, p, sizeof buf, " -> ");
+        p = dbgPutStr(buf, p, sizeof buf, extra);
+    }
+    if (p + 1 < sizeof buf) buf[p++] = '\n';
+    dbgAppendRaw(buf, p);
+}
+
+__attribute__((noinline)) static void dbgTrackHandle(u32 h, const char* name) {
+    if (!dbg_ready || !h || !name || !name[0]) return;
+    const u32 slot = __atomic_fetch_add(&dbg_hmap_pos, 1, __ATOMIC_RELAXED) & 63u;
+    dbg_hmap[slot].h = h;
+    for (u32 k = 0; k < 8; k++) dbg_hmap[slot].name[k] = name[k];
+    dbg_hmap[slot].name[8] = 0;
+}
+
+__attribute__((noinline)) static void dbgLogBreak(const u64* r) {
+    if (!dbg_ready) return;
+    const u32 reason = (u32)r[0];
+    const u64 addr = r[1];
+    const u64 sz = r[2];
+    u32 res_val = 0;
+    int has_res = 0;
+    if (addr && sz >= 4 && sz <= 0x100) {
+        MemoryInfo mi = {0};
+        u32 pg = 0;
+        if (R_SUCCEEDED(svcQueryMemory(&mi, &pg, addr)) && (mi.perm & Perm_R)) {
+            res_val = rd32((const volatile u8*)(uintptr_t)addr);
+            has_res = 1;
+        }
+    }
+    /* Saved trampoline frame is at (u8*)r + 0x2c0: [0]=caller x29, [1]=caller x30 (LR) */
+    const u64* tf = (const u64*)((const u8*)r + 0x2c0);
+    u64 fp = tf[0];
+    u64 lr0 = tf[1];
+    char buf[220];
+    u32 p = 0;
+    p = dbgPutStr(buf, p, sizeof buf, "BREAK rsn=");
+    p = dbgPutHex(buf, p, sizeof buf, reason);
+    if (has_res) {
+        const u32 mod = res_val & 0x1FFu;
+        const u32 desc = (res_val >> 9) & 0x1FFFu;
+        p = dbgPutStr(buf, p, sizeof buf, " res=");
+        p = dbgPutHex(buf, p, sizeof buf, res_val);
+        p = dbgPutStr(buf, p, sizeof buf, " (");
+        p = dbgPutDec(buf, p, sizeof buf, 2000u + mod);
+        p = dbgPutStr(buf, p, sizeof buf, "-");
+        p = dbgPutDec(buf, p, sizeof buf, desc);
+        p = dbgPutStr(buf, p, sizeof buf, ")");
+    }
+    /* Walk up to 4 frames and log module-relative offsets (strip ARMv8.3 PAC bits) */
+    u64 cur_lr = lr0 & 0x0000FFFFFFFFFFFFull;
+    for (u32 f = 0; f < 4 && cur_lr; f++) {
+        MemoryInfo mi = {0};
+        u32 pg = 0;
+        if (R_SUCCEEDED(svcQueryMemory(&mi, &pg, cur_lr)) && (mi.perm & Perm_X)) {
+            p = dbgPutStr(buf, p, sizeof buf, " f");
+            p = dbgPutDec(buf, p, sizeof buf, f);
+            p = dbgPutStr(buf, p, sizeof buf, "=");
+            p = dbgPutHex(buf, p, sizeof buf, (u32)(cur_lr - mi.addr));
+            p = dbgPutStr(buf, p, sizeof buf, "/");
+            p = dbgPutHex(buf, p, sizeof buf, (u32)(mi.size >> 12));
+        }
+        if (!fp || (fp & 7)) break;
+        MemoryInfo fmi = {0};
+        u32 fpg = 0;
+        if (R_FAILED(svcQueryMemory(&fmi, &fpg, fp)) || !(fmi.perm & Perm_R) || fp + 16 > fmi.addr + fmi.size) break;
+        const u64* pair = (const u64*)(uintptr_t)fp;
+        fp = pair[0];
+        cur_lr = pair[1] & 0x0000FFFFFFFFFFFFull;
+    }
+    if (p + 1 < sizeof buf) buf[p++] = '\n';
+    dbgAppendRaw(buf, p);
+}
+
+__attribute__((noinline)) static void dbgLogAbortBrk(const u64* r) {
+    if (!dbg_ready) return;
+    const u32 w19 = (u32)r[18];  /* x19 saved at [sp, #0x90] in hooks.s = AbortImpl nn::Result */
+    const u32 w0 = (u32)r[0];
+    const u64* tf = (const u64*)((const u8*)r + 0x2c0);
+    u64 fp = tf[0];
+    u64 cur_lr = tf[1] & 0x0000FFFFFFFFFFFFull;
+    char buf[240];
+    u32 p = 0;
+    p = dbgPutStr(buf, p, sizeof buf, "ABORT_BRK res=");
+    p = dbgPutHex(buf, p, sizeof buf, w19);
+    p = dbgPutStr(buf, p, sizeof buf, " (");
+    p = dbgPutDec(buf, p, sizeof buf, 2000u + (w19 & 0x1FFu));
+    p = dbgPutStr(buf, p, sizeof buf, "-");
+    p = dbgPutDec(buf, p, sizeof buf, (w19 >> 9) & 0x1FFFu);
+    p = dbgPutStr(buf, p, sizeof buf, ") w0=");
+    p = dbgPutHex(buf, p, sizeof buf, w0);
+    for (u32 f = 0; f < 5 && (cur_lr || fp); f++) {
+        if (cur_lr) {
+            MemoryInfo mi = {0};
+            u32 pg = 0;
+            if (R_SUCCEEDED(svcQueryMemory(&mi, &pg, cur_lr)) && (mi.perm & Perm_X)) {
+                p = dbgPutStr(buf, p, sizeof buf, " f");
+                p = dbgPutDec(buf, p, sizeof buf, f);
+                p = dbgPutStr(buf, p, sizeof buf, "=");
+                p = dbgPutHex(buf, p, sizeof buf, (u32)(cur_lr - mi.addr));
+                p = dbgPutStr(buf, p, sizeof buf, "/");
+                p = dbgPutHex(buf, p, sizeof buf, (u32)(mi.size >> 12));
+            }
+        }
+        if (!fp || (fp & 7)) break;
+        MemoryInfo fmi = {0};
+        u32 fpg = 0;
+        if (R_FAILED(svcQueryMemory(&fmi, &fpg, fp)) || !(fmi.perm & Perm_R) || fp + 16 > fmi.addr + fmi.size) break;
+        const u64* pair = (const u64*)(uintptr_t)fp;
+        fp = pair[0];
+        cur_lr = pair[1] & 0x0000FFFFFFFFFFFFull;
+    }
+    if (p + 1 < sizeof buf) buf[p++] = '\n';
+    dbgAppendRaw(buf, p);
+}
+
+__attribute__((noinline)) static void dbgLogExit(const u64* r) {
+    if (!dbg_ready) return;
+    const u64* tf = (const u64*)((const u8*)r + 0x2c0);
+    u64 fp = tf[0];
+    u64 cur_lr = tf[1] & 0x0000FFFFFFFFFFFFull;
+    char buf[180];
+    u32 p = 0;
+    p = dbgPutStr(buf, p, sizeof buf, "EXIT_PROC");
+    for (u32 f = 0; f < 4 && cur_lr; f++) {
+        MemoryInfo mi = {0};
+        u32 pg = 0;
+        if (R_SUCCEEDED(svcQueryMemory(&mi, &pg, cur_lr)) && (mi.perm & Perm_X)) {
+            p = dbgPutStr(buf, p, sizeof buf, " f");
+            p = dbgPutDec(buf, p, sizeof buf, f);
+            p = dbgPutStr(buf, p, sizeof buf, "=");
+            p = dbgPutHex(buf, p, sizeof buf, (u32)(cur_lr - mi.addr));
+            p = dbgPutStr(buf, p, sizeof buf, "/");
+            p = dbgPutHex(buf, p, sizeof buf, (u32)(mi.size >> 12));
+        }
+        if (!fp || (fp & 7)) break;
+        MemoryInfo fmi = {0};
+        u32 fpg = 0;
+        if (R_FAILED(svcQueryMemory(&fmi, &fpg, fp)) || !(fmi.perm & Perm_R) || fp + 16 > fmi.addr + fmi.size) break;
+        const u64* pair = (const u64*)(uintptr_t)fp;
+        fp = pair[0];
+        cur_lr = pair[1] & 0x0000FFFFFFFFFFFFull;
+    }
+    if (p + 1 < sizeof buf) buf[p++] = '\n';
+    dbgAppendRaw(buf, p);
+}
+
+__attribute__((noinline)) static void dbgLogPort(const char* name, u32 rc) {
+    if (!dbg_ready || !name || !name[0]) return;
+    char buf[96];
+    u32 p = 0;
+    p = dbgPutStr(buf, p, sizeof buf, "PORT ");
+    for (u32 k = 0; k < 16 && name[k] >= 0x20 && name[k] < 0x7F && p + 1 < sizeof buf; k++) buf[p++] = name[k];
+    p = dbgPutStr(buf, p, sizeof buf, " rc=");
+    p = dbgPutHex(buf, p, sizeof buf, rc);
+    if (p + 1 < sizeof buf) buf[p++] = '\n';
+    dbgAppendRaw(buf, p);
+}
+
+static u8 dbg_exc_stack[0x4000] __attribute__((aligned(4096)));
+static u8 dbg_exc_info[0x400] __attribute__((aligned(16)));
+static u64 dbg_abort_holder[16] __attribute__((aligned(16)));
+static u64 dbg_sdk_abort_holder[16] __attribute__((aligned(16)));
+static u32 dbg_handlers_done;
+
+static u32 dbgPutAddrMod(char* dst, u32 pos, u32 cap, u64 raw_addr) {
+    const u64 addr = raw_addr & 0x0000FFFFFFFFFFFFull;
+    MemoryInfo mi = {0};
+    u32 pg = 0;
+    if (addr && R_SUCCEEDED(svcQueryMemory(&mi, &pg, addr)) && (mi.perm & Perm_X)) {
+        pos = dbgPutHex(dst, pos, cap, (u32)(addr - mi.addr));
+        pos = dbgPutStr(dst, pos, cap, "/");
+        pos = dbgPutHex(dst, pos, cap, (u32)(mi.size >> 12));
+        return pos;
+    }
+    pos = dbgPutHex(dst, pos, cap, (u32)(addr >> 32));
+    pos = dbgPutStr(dst, pos, cap, ":");
+    pos = dbgPutHex(dst, pos, cap, (u32)addr);
+    return pos;
+}
+
+static u32 dbgPutSafeStr(char* dst, u32 pos, u32 cap, u64 ptr, u32 max_chars) {
+    const u64 p = ptr & 0x0000FFFFFFFFFFFFull;
+    if (!p) return pos;
+    MemoryInfo mi = {0};
+    u32 pg = 0;
+    if (R_FAILED(svcQueryMemory(&mi, &pg, p)) || !(mi.perm & Perm_R)) return pos;
+    const u8* s = (const u8*)(uintptr_t)p;
+    const u64 avail = (mi.addr + mi.size > p) ? (mi.addr + mi.size - p) : 0;
+    const u32 lim = avail < max_chars ? (u32)avail : max_chars;
+    for (u32 k = 0; k < lim && s[k] && pos + 1 < cap; k++) {
+        const u8 c = s[k];
+        if (c >= 0x20 && c < 0x7F) dst[pos++] = (char)c;
+    }
+    return pos;
+}
+
+static void dbgUserExceptionHandler(void* info_ptr) {
+    if (!dbg_ready || !info_ptr) return;
+    const u8* b = (const u8*)info_ptr;
+    const u32 err_desc = rd32(b + 0x00);
+    const u64 fp = rd64(b + 0xF0);
+    const u64 lr = rd64(b + 0xF8);
+    const u64 sp_v = rd64(b + 0x100);
+    const u64 pc = rd64(b + 0x108);
+    const u32 esr = rd32(b + 0x120);
+    const u64 far = rd64(b + 0x128);
+    char buf[320];
+    u32 p = 0;
+    p = dbgPutStr(buf, p, sizeof buf, "EXC desc=");
+    p = dbgPutHex(buf, p, sizeof buf, err_desc);
+    p = dbgPutStr(buf, p, sizeof buf, " pc=");
+    p = dbgPutAddrMod(buf, p, sizeof buf, pc);
+    p = dbgPutStr(buf, p, sizeof buf, " lr=");
+    p = dbgPutAddrMod(buf, p, sizeof buf, lr);
+    p = dbgPutStr(buf, p, sizeof buf, " esr=");
+    p = dbgPutHex(buf, p, sizeof buf, esr);
+    p = dbgPutStr(buf, p, sizeof buf, " far=");
+    p = dbgPutHex(buf, p, sizeof buf, (u32)(far >> 32));
+    p = dbgPutStr(buf, p, sizeof buf, ":");
+    p = dbgPutHex(buf, p, sizeof buf, (u32)far);
+    p = dbgPutStr(buf, p, sizeof buf, " sp=");
+    p = dbgPutHex(buf, p, sizeof buf, (u32)sp_v);
+    /* Walk up to 4 frames from fp */
+    u64 cur_fp = fp & 0x0000FFFFFFFFFFFFull;
+    for (u32 f = 0; f < 4 && cur_fp && !(cur_fp & 7); f++) {
+        MemoryInfo fmi = {0};
+        u32 fpg = 0;
+        if (R_FAILED(svcQueryMemory(&fmi, &fpg, cur_fp)) || !(fmi.perm & Perm_R) || cur_fp + 16 > fmi.addr + fmi.size) break;
+        const u64* pair = (const u64*)(uintptr_t)cur_fp;
+        p = dbgPutStr(buf, p, sizeof buf, " f");
+        p = dbgPutDec(buf, p, sizeof buf, f);
+        p = dbgPutStr(buf, p, sizeof buf, "=");
+        p = dbgPutAddrMod(buf, p, sizeof buf, pair[1]);
+        cur_fp = pair[0] & 0x0000FFFFFFFFFFFFull;
+    }
+    if (p + 1 < sizeof buf) buf[p++] = '\n';
+    dbgAppendRaw(buf, p);
+}
+
+static void dbgAbortObserver(const void* info_ptr) {
+    if (!dbg_ready || !info_ptr) return;
+    const u8* b = (const u8*)info_ptr;
+    const u64 expr = rd64(b + 0x10);
+    const u64 func = rd64(b + 0x18);
+    const u64 file = rd64(b + 0x20);
+    const u32 line = rd32(b + 0x28);
+    const u32 res = rd32(b + 0x30);
+    char buf[320];
+    u32 p = 0;
+    p = dbgPutStr(buf, p, sizeof buf, "ABORT res=");
+    p = dbgPutHex(buf, p, sizeof buf, res);
+    p = dbgPutStr(buf, p, sizeof buf, " (");
+    p = dbgPutDec(buf, p, sizeof buf, 2000u + (res & 0x1FFu));
+    p = dbgPutStr(buf, p, sizeof buf, "-");
+    p = dbgPutDec(buf, p, sizeof buf, (res >> 9) & 0x1FFFu);
+    p = dbgPutStr(buf, p, sizeof buf, ") line=");
+    p = dbgPutDec(buf, p, sizeof buf, line);
+    p = dbgPutStr(buf, p, sizeof buf, " fn=");
+    p = dbgPutSafeStr(buf, p, sizeof buf, func, 48);
+    p = dbgPutStr(buf, p, sizeof buf, " expr=");
+    p = dbgPutSafeStr(buf, p, sizeof buf, expr, 64);
+    p = dbgPutStr(buf, p, sizeof buf, " file=");
+    p = dbgPutSafeStr(buf, p, sizeof buf, file, 48);
+    if (p + 1 < sizeof buf) buf[p++] = '\n';
+    dbgAppendRaw(buf, p);
+}
+
+static int dbgSdkUserExceptionHandler(void* info_ptr) {
+    dbgUserExceptionHandler(info_ptr);
+    return 0;
+}
+
+__attribute__((noinline)) static void dbgInstallHandlersOnce(void) {
+    if (!dbg_ready || __atomic_exchange_n(&dbg_handlers_done, 1u, __ATOMIC_ACQ_REL)) return;
+    int h_exc = 0, h_ab = 0, h_sab = 0;
+    if (nnOsEnableUserExceptionHandlerOnDebugging) {
+        nnOsEnableUserExceptionHandlerOnDebugging(1);
+    }
+    if (nnOsSetSdkUserExceptionHandler) {
+        nnOsSetSdkUserExceptionHandler(dbgSdkUserExceptionHandler, dbg_exc_stack, sizeof dbg_exc_stack, dbg_exc_info);
+        h_exc |= 2;
+    }
+    if (nnOsSetUserExceptionHandler) {
+        nnOsSetUserExceptionHandler(dbgUserExceptionHandler, dbg_exc_stack, sizeof dbg_exc_stack, dbg_exc_info);
+        h_exc |= 1;
+    }
+    if (nnDiagInitAbortObserverHolder && nnDiagRegisterAbortObserver) {
+        nnDiagInitAbortObserverHolder(dbg_abort_holder, dbgAbortObserver);
+        nnDiagRegisterAbortObserver(dbg_abort_holder);
+        h_ab = 1;
+    }
+    if (nnDiagInitSdkAbortObserverHolder && nnDiagRegisterSdkAbortObserver) {
+        nnDiagInitSdkAbortObserverHolder(dbg_sdk_abort_holder, dbgAbortObserver);
+        nnDiagRegisterSdkAbortObserver(dbg_sdk_abort_holder);
+        h_sab = 1;
+    }
+    char buf[64];
+    u32 p = 0;
+    p = dbgPutStr(buf, p, sizeof buf, "HANDLERS exc=");
+    p = dbgPutDec(buf, p, sizeof buf, (u32)h_exc);
+    p = dbgPutStr(buf, p, sizeof buf, " ab=");
+    p = dbgPutDec(buf, p, sizeof buf, (u32)h_ab);
+    p = dbgPutStr(buf, p, sizeof buf, " sab=");
+    p = dbgPutDec(buf, p, sizeof buf, (u32)h_sab);
+    if (p + 1 < sizeof buf) buf[p++] = '\n';
+    dbgAppendRaw(buf, p);
+}
+
+__attribute__((noinline)) static void dbgLogSvcErr(const char* tag, u32 h, u32 cmd, u32 rc) {
+    if (!dbg_ready) return;
+    const u32 seq = __atomic_fetch_add(&dbg_err_count, 1, __ATOMIC_RELAXED);
+    if (seq >= 64) return;
+    const char* sname = 0;
+    for (u32 k = 0; k < 64; k++) {
+        if (dbg_hmap[k].h == h) { sname = dbg_hmap[k].name; break; }
+    }
+    char buf[112];
+    u32 p = 0;
+    p = dbgPutStr(buf, p, sizeof buf, tag);
+    p = dbgPutStr(buf, p, sizeof buf, " #");
+    p = dbgPutDec(buf, p, sizeof buf, seq);
+    p = dbgPutStr(buf, p, sizeof buf, " ");
+    if (sname && sname[0]) p = dbgPutStr(buf, p, sizeof buf, sname);
+    else p = dbgPutHex(buf, p, sizeof buf, h);
+    p = dbgPutStr(buf, p, sizeof buf, " cmd=");
+    p = dbgPutDec(buf, p, sizeof buf, cmd);
+    p = dbgPutStr(buf, p, sizeof buf, " rc=");
+    p = dbgPutHex(buf, p, sizeof buf, rc);
+    if (p + 1 < sizeof buf) buf[p++] = '\n';
+    dbgAppendRaw(buf, p);
+}
+
+__attribute__((noinline)) static void dbgLogHostErr(u32 h, u32 cmd, u32 rc) {
+    if (!dbg_ready) return;
+    const u32 seq = __atomic_fetch_add(&dbg_err_count, 1, __ATOMIC_RELAXED);
+    if (seq >= 64) return;
+    const char* sname = 0;
+    for (u32 k = 0; k < 64; k++) {
+        if (dbg_hmap[k].h == h) { sname = dbg_hmap[k].name; break; }
+    }
+    char buf[96];
+    u32 p = 0;
+    p = dbgPutStr(buf, p, sizeof buf, "HOST_ERR #");
+    p = dbgPutDec(buf, p, sizeof buf, seq);
+    p = dbgPutStr(buf, p, sizeof buf, " ");
+    if (sname && sname[0]) p = dbgPutStr(buf, p, sizeof buf, sname);
+    else p = dbgPutHex(buf, p, sizeof buf, h);
+    p = dbgPutStr(buf, p, sizeof buf, " cmd=");
+    p = dbgPutDec(buf, p, sizeof buf, cmd);
+    p = dbgPutStr(buf, p, sizeof buf, " rc=");
+    p = dbgPutHex(buf, p, sizeof buf, rc);
+    if (p + 1 < sizeof buf) buf[p++] = '\n';
+    dbgAppendRaw(buf, p);
+}
+
+__attribute__((noinline)) static void dbgLogIpc(const char* svc, u32 cmd, int domain, int first, u32 result) {
+    if (!dbg_ready) return;
+    /* Deduplicate consecutive identical (svc, cmd) bursts (e.g. 100x BuildRandom) so later services stay visible */
+    static char last_svc[9];
+    static u32 last_cmd = ~0u;
+    if (cmd == last_cmd && same8(svc, last_svc)) return;
+    for (u32 k = 0; k < 8; k++) last_svc[k] = svc[k];
+    last_svc[8] = 0;
+    last_cmd = cmd;
+    const u32 seq = __atomic_fetch_add(&dbg_ipc_count, 1, __ATOMIC_RELAXED);
+    if (seq >= 128) return;
+    char buf[96];
+    u32 p = 0;
+    p = dbgPutStr(buf, p, sizeof buf, "IPC #");
+    p = dbgPutDec(buf, p, sizeof buf, seq);
+    p = dbgPutStr(buf, p, sizeof buf, " ");
+    p = dbgPutStr(buf, p, sizeof buf, svc);
+    p = dbgPutStr(buf, p, sizeof buf, " cmd=");
+    p = dbgPutDec(buf, p, sizeof buf, cmd);
+    p = dbgPutStr(buf, p, sizeof buf, domain ? (first ? " dom0" : " domC") : (first ? " plain0" : " plainC"));
+    if (result) {
+        p = dbgPutStr(buf, p, sizeof buf, " rc=");
+        p = dbgPutHex(buf, p, sizeof buf, result);
+    }
+    if (p + 1 < sizeof buf) buf[p++] = '\n';
+    dbgAppendRaw(buf, p);
 }
 
 /// The user's folder: its place in save_users, or -1. Made on the card; a
@@ -1083,6 +1796,38 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
         r[1] = !rc && index >= 0 && (u32)index < used ? place[index] : (u64)(s64)index;
         return;
     }
+    case 0x26:
+        if (standinDebug.debug_log) dbgLogBreak(r);
+        svcBreak((u32)r[0], r[1], r[2]);
+        return;
+    case 0x07:
+        if (standinDebug.debug_log) dbgLogExit(r);
+        svcExitProcess();
+        return;
+    case 0x01: {
+        void* out_addr = 0;
+        const u32 rc = svcSetHeapSize(&out_addr, r[1]);
+        if (rc && standinDebug.debug_log) dbgLogSvcErr("HEAP_ERR", 0, (u32)(r[1] >> 20), rc);
+        r[0] = rc;
+        r[1] = (u64)(uintptr_t)out_addr;
+        return;
+    }
+    case 0x1F: {
+        Handle ph = INVALID_HANDLE;
+        const char* pname = (const char*)(uintptr_t)r[1];
+        const u32 rc = svcConnectToNamedPort(&ph, pname);
+        if (standinDebug.debug_log) {
+            if (!rc && pname) dbgTrackHandle(ph, pname);
+            if (rc || (pname && !same8(pname, "sm:"))) dbgLogPort(pname, rc);
+        }
+        r[0] = rc;
+        r[1] = ph;
+        return;
+    }
+    case 0xFF:
+        if (standinDebug.debug_log) dbgLogAbortBrk(r);
+        __asm__ volatile("brk #0");
+        return;
     }
 }
 
@@ -1118,12 +1863,14 @@ static struct {
     u32 numbers[MAX_SITES];
 } work;
 
+static u32 inst_stage, inst_found, inst_rc_ro, inst_rc_attach, inst_rc_tramp, inst_rc_sites;
 #ifdef STANDIN_DIAG
 static u32 diag_found, diag_rc_ro = 0xFFFFFFFF, diag_rc_attach = 0xFFFFFFFF, diag_rc_tramp = 0xFFFFFFFF, diag_rc_sites = 0xFFFFFFFF;
 static u64 diag_site, diag_tramp;
 #endif
 /// 1 when the SDK's calls were patched (both writes done); 0 when the game is left as it is.
 static int install(void) {
+    inst_stage = 1;
     // The SDK's code: the region that holds its SM client.
     MemoryInfo info = {0};
     u32 page = 0;
@@ -1131,25 +1878,39 @@ static int install(void) {
         R_FAILED(svcQueryMemory(&info, &page, (u64)(uintptr_t)nnSmGetServiceHandle)) ||
         info.perm != Perm_Rx || !info.size)
         return 0;
-    static const u32 numbers[] = {0x21, 0x22, 0x16, 0x12, 0x17, 0x18};
+    inst_stage = 2;
+    static const u32 numbers[] = {0x21, 0x22, 0x16, 0x12, 0x17, 0x18, 0x26, 0x07, 0x01, 0x1F, 0xFF};
     void (*const entries[])(void) = {standinEntry21, standinEntry22, standinEntry16,
-                                     standinEntry12, standinEntry17, standinEntry18};
+                                     standinEntry12, standinEntry17, standinEntry18,
+                                     standinEntry26, standinEntry07, standinEntry01,
+                                     standinEntry1F, standinEntryBrk};
+    const u32 ncount = standinDebug.debug_log ? 10u : 6u;
     const u32* code = (const u32*)(uintptr_t)info.addr;
     const u64 words = info.size / 4;
     u32 found = 0;
+    u32 brk_seen = 0;
     for (u64 k = 0; k < words; k++) {
         const u32 word = code[k];
+        if (standinDebug.debug_log && word == 0xD4200000u && brk_seen < 4) {
+            if (found == MAX_SITES) { inst_found = found; return 0; }
+            work.sites[found] = info.addr + k * 4;
+            work.numbers[found++] = 10u;
+            brk_seen++;
+            continue;
+        }
         if ((word & 0xFFE0001Fu) != 0xD4000001u) continue;
         const u32 n = (word >> 5) & 0xFFFF;
         u32 which = 0;
-        while (which < 6 && numbers[which] != n) which++;
-        if (which == 6) continue;
-        if (found == MAX_SITES) return 0;  // more than expected: leave the game as it is
+        while (which < ncount && numbers[which] != n) which++;
+        if (which == ncount) continue;
+        if (found == MAX_SITES) { inst_found = found; return 0; }  // more than expected
         work.sites[found] = info.addr + k * 4;
         work.numbers[found++] = which;
     }
+    inst_found = found;
     if (!found) return 0;
 
+    inst_stage = 3;
     const u64 tramp = (u64)(uintptr_t)standinTrampolines;
     for (u32 k = 0; k < found; k++) {
         const u64 t = tramp + 16 * k;
@@ -1159,23 +1920,29 @@ static int install(void) {
             return 0;
     }
 
+    inst_stage = 4;
     Service ro;
 #ifdef STANDIN_DIAG
     diag_found = found, diag_site = work.sites[0], diag_tramp = tramp;
-    diag_rc_ro = openRo(&ro);
+    diag_rc_ro = inst_rc_ro = openRo(&ro);
     if (R_FAILED(diag_rc_ro)) return 0;
-    diag_rc_attach = kaihenAttachProcess(&ro);
+    inst_stage = 5;
+    diag_rc_attach = inst_rc_attach = kaihenAttachProcess(&ro);
     if (R_FAILED(diag_rc_attach)) {
         serviceClose(&ro);
         return 0;
     }
 #else
-    if (R_FAILED(openRo(&ro))) return 0;
-    if (R_FAILED(kaihenAttachProcess(&ro))) {
+    inst_rc_ro = openRo(&ro);
+    if (R_FAILED(inst_rc_ro)) return 0;
+    inst_stage = 5;
+    inst_rc_attach = kaihenAttachProcess(&ro);
+    if (R_FAILED(inst_rc_attach)) {
         serviceClose(&ro);
         return 0;
     }
 #endif
+    inst_stage = 6;
     // The trampolines first, in one range: brk until now.
     u32* tp = work.tramp_payload;
     for (u32 k = 0; k < 4 * found; k++) *tp++ = 0xD4200000u;
@@ -1188,6 +1955,7 @@ static int install(void) {
     }
     work.writes[0] = (KaihenCodeWrite){tramp, 16 * found, KaihenCodeWriteFlag_CheckExpected};
     Result rc = kaihenWriteCode(&ro, work.writes, 1, work.tramp_payload, 2 * 16 * found, 0);
+    inst_rc_tramp = rc;
 #ifdef STANDIN_DIAG
     diag_rc_tramp = rc;
     if (STANDIN_DIAG == 5) {  // (the trampolines alone: the SDK's code isn't written)
@@ -1196,27 +1964,32 @@ static int install(void) {
     }
 #endif
     if (R_SUCCEEDED(rc)) {
+        inst_stage = 7;
         // Then each call: its own instruction expected, a branch to its
         // trampoline written.
         for (u32 k = 0; k < found; k++) {
             work.writes[k] = (KaihenCodeWrite){work.sites[k], 4, KaihenCodeWriteFlag_CheckExpected};
-            work.site_payload[2 * k] = svcWord(numbers[work.numbers[k]]);
+            const u32 num = numbers[work.numbers[k]];
+            work.site_payload[2 * k] = (num == 0xFFu) ? 0xD4200000u : svcWord(num);
             work.site_payload[2 * k + 1] = branch(work.sites[k], tramp + 16 * k, 0);
         }
         rc = kaihenWriteCode(&ro, work.writes, found, work.site_payload, 8 * found, 0);
+        inst_rc_sites = rc;
 #ifdef STANDIN_DIAG
         diag_rc_sites = rc;
 #endif
     }
+    if (R_SUCCEEDED(rc)) inst_stage = 8;
     serviceClose(&ro);
     return R_SUCCEEDED(rc);
 }
 
-/// The SD card opened for saves and/or AOC/S2E images through RO and HEN.
-static void savesOpen(void) {
+/// The SD card opened for saves, AOC/S2E images, and/or debug logging through RO and HEN.
+static void savesOpen(int force_sd) {
     const int want_saves = standinSaves.dir[0] != 0;
     const int want_aoc = standinAoc.active && (standinAoc.count > 0 || standinAoc.p0_romfs[0] != 0);
-    if (!want_saves && !want_aoc) return;
+    const int want_dbg = (standinDebug.debug_log != 0) || force_sd;
+    if (!want_saves && !want_aoc && !want_dbg) return;
     if (want_saves) save_state = 2;
     Service ro = {0}, hen = {0}, root = {0}, sd = {0};
     if (R_FAILED(openRo(&ro))) return;
@@ -1252,6 +2025,31 @@ static void savesOpen(void) {
         }
         saveMkdir(dir);
     }
+}
+
+__attribute__((noinline)) static void dbgLogInitSummary(int patched) {
+    dbgInitFile();
+    if (!dbg_ready) return;
+    char buf[160];
+    u32 p = 0;
+    p = dbgPutStr(buf, p, sizeof buf, patched ? "INIT OK stage=" : "FATAL install_fail stage=");
+    p = dbgPutDec(buf, p, sizeof buf, inst_stage);
+    p = dbgPutStr(buf, p, sizeof buf, " sites=");
+    p = dbgPutDec(buf, p, sizeof buf, inst_found);
+    p = dbgPutStr(buf, p, sizeof buf, " ro=");
+    p = dbgPutHex(buf, p, sizeof buf, inst_rc_ro);
+    p = dbgPutStr(buf, p, sizeof buf, " att=");
+    p = dbgPutHex(buf, p, sizeof buf, inst_rc_attach);
+    p = dbgPutStr(buf, p, sizeof buf, " tr=");
+    p = dbgPutHex(buf, p, sizeof buf, inst_rc_tramp);
+    p = dbgPutStr(buf, p, sizeof buf, " wr=");
+    p = dbgPutHex(buf, p, sizeof buf, inst_rc_sites);
+    p = dbgPutStr(buf, p, sizeof buf, " sav=");
+    p = dbgPutDec(buf, p, sizeof buf, (u32)save_state);
+    p = dbgPutStr(buf, p, sizeof buf, " aoc=");
+    p = dbgPutDec(buf, p, sizeof buf, standinAoc.active ? standinAoc.count : 0);
+    if (p + 1 < sizeof buf) buf[p++] = '\n';
+    dbgAppendRaw(buf, p);
 }
 
 #if defined(STANDIN_SDPROBE) || (defined(STANDIN_DIAG) && (STANDIN_DIAG == 4 || STANDIN_DIAG == 5))
@@ -1499,10 +2297,14 @@ __attribute__((visibility("hidden"))) void standinInit(void) {
     return;
 #endif
     const int patched = install();
+    const int fatal_save = (standinSaves.dir[0] && !patched);
+    savesOpen(fatal_save);
+    if (standinDebug.debug_log || fatal_save) {
+        dbgLogInitSummary(patched);
+    }
     // (the saves were to be served from the card, so the tool didn't swap them: with the SDK's calls not patched the game would
     // save into the title's own. Ended here instead, before its main; the tool's option is to be turned off for this game)
-    if (standinSaves.dir[0] && !patched) svcExitProcess();
-    savesOpen();
+    if (fatal_save) svcExitProcess();
 #ifdef STANDIN_SDPROBE
     sdProbe();
 #endif

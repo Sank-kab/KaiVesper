@@ -29,12 +29,14 @@ typedef struct {
     bool enable_standin;    /* Inject embedded Stand-in subsdk into free subsdk0..9 slot */
     bool enable_sd_saves;   /* Redirect Account/Device/Temp/Cache saves to sdmc:/vesper/sd_saves/<slug> */
     bool enable_aoc;        /* Mount bundled aoc_*.romfs.bin / romfs_p0.bin via Stand-in */
+    bool enable_debug_log;  /* Enable runtime diagnostic logging to sdmc:/vesper/standin.log */
 } VesperStandinOpts;
 
 /* Persistent KaiVesper experimental options (sdmc:/vesper/options.cfg) */
 typedef struct {
     bool standin_enabled;
     bool sd_saves_enabled;
+    bool standin_debug;
 } VesperOptions;
 
 void vesper_options_load(VesperOptions* out);
