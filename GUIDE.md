@@ -111,7 +111,7 @@ Insert your microSD card into your PC's card reader (recommended for fast multi-
 4. Pick your **MicroSD Drive** (or a local PC folder if you want to copy later).
 5. Leave **`Auto-patch SDK compatibility`** checked (recommended!).
 6. Click **`Extract & Place on SD`**.
-   - KaiVesper-Prep automatically detects `SW1` / `SW2` / `S2E`, copies clean `exefs/` (skipping `main.npdm` while exporting `meta.bin`), pre-bakes universal SDK patches (`FinishStartupLogo`, `MountTemporaryStorage`, `MountCacheStorage`, `ProfanityFilter`), exports `icon.jpg` + `vesper.info`, extracts any bundled Upgrade Pack / DLC into `aoc_XXX.romfs.bin`, and packs `romfs.bin` directly onto your microSD!
+   - KaiVesper-Prep automatically detects `SW1` / `SW2` / `S2E`, copies clean `exefs/` (skipping `main.npdm` while exporting `meta.bin`), pre-bakes universal SDK patches (`FinishStartupLogo`, `MountTemporaryStorage -> RamDisk`, BTI-safe `ProfanityFilter` — leaving Cache storage persistent on microSD via SD Direct Saves), exports `icon.jpg` + `vesper.info`, extracts any bundled Upgrade Pack / DLC into `aoc_XXX.romfs.bin`, and packs `romfs.bin` directly onto your microSD!
 
 ### Option B — From unencrypted `exefs/` + `romfs/` folders (Tab 2)
 1. Open **Tab 2 — `ExeFS + RomFS (SW1 / SW2)`**.
@@ -219,7 +219,7 @@ Safely eject the microSD card and put it back into your Switch 2.
 1. **(Optional) Back up saves:** click **`Backup Saves`** in KaiVesper-Prep.
 2. **Update both apps:** download **`KaiVesper-Prep v0.7.0-beta`** and update **`kaivesper.nro`** (`SD:/switch/kaivesper.nro` or 1-click **`Update kaivesper.nro`**).
 3. **Rebuild patched `kaiHEN 20261201.1` *(recommended even coming from `v0.6.x`!)*:** click **`Patch & Build kaiHEN 20261201.1`** in Tab 3 (and **`Install kaiHEN to SD`** if using Civ VII), then **reboot your Switch 2 once** so the new bidirectional `RemoteMemorySize` / `SystemResourceSize` & XOM/ShadowStack merge loads cleanly.
-4. **Re-patch existing SD games & re-activate active titles:** select your MicroSD (or USB MTP) and click **`Patch Existing SD Games`** (takes seconds — never touches `romfs.bin`). Then in **KaiVesper** on Switch 2, re-select your active game so the new `v0.7.0-beta` Stand-in module is injected.
+4. **Re-patch existing SD games & re-activate active titles:** select your MicroSD (or USB MTP) and click **`Patch Existing SD Games`** (takes seconds — never touches `romfs.bin`). Then in **KaiVesper** on Switch 2, re-select your active game so the new `v0.7.0-beta` Stand-in module is injected. *(If a Switch 2 game pre-baked by `v0.6.0-beta` still closes on launch due to an older non-BTI `ProfanityFilter` patch, either disable its `.ips32` in KaiVesper's `[>]` Patch Manager or restore a clean `exefs/sdk` and re-patch.)*
 5. **Check your 3 Host slots:** open KaiVesper → **Hosts** (`[R]`) and confirm your `SW1`, native `SW2`, and `S2E` Hosts *(avoid `Host requires NSO/Online Auth` titles; `Manual Logo`, `StartupUserAccount=0`, `VideoCapture=0`, and mismatched memory budgets are now handled automatically!)*.
 6. **Launch:** your old saves in `/vesper/saves/` automatically migrate to `/vesper/sd_saves/` on first launch!
 

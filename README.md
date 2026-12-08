@@ -89,6 +89,7 @@ Follow these steps in order for a smooth upgrade (your existing games and saves 
    - **Reboot your Switch 2 completely once** before launching the new `kaiHEN` (an older `kaiHEN` resident stays in RAM until reboot!).
 4. **(Recommended) Re-patch existing SD games & re-activate active titles:**
    - In KaiVesper-Prep `v0.7.0-beta`, select your **MicroSD drive** (or Switch 2 over USB **OunceMTP / `kai-mtp`**) and click **`Patch Existing SD Games`** (takes seconds, never touches `romfs.bin`). This fixes Switch 2 `paciasp` BTI stubs, scans `subsdk0..9` (Unity/`il2cpp` games), fixes leaf `retab`/`retaa` hooks, and stops baking unnecessary `MountCacheStorage -> RamDisk` patches.
+   - *(Note for `v0.6.0-beta` upgraders: if a Switch 2 game already had an older `ProfanityFilter` patch pre-baked into `exefs/sdk` or in `exefs_patches/` and still closes on launch, either disable that `.ips32` in KaiVesper's `[>]` Patch Manager — `v0.7.0-beta`'s Stand-in handles `ngc:u` automatically — or restore a clean `exefs/sdk` and re-patch.)*
    - In **KaiVesper** on Switch 2, **re-select your active game** (toggle Stock `[X]` and press `[A]` again, or swap games) so the new `v0.7.0-beta` Stand-in `subsdk` is injected into `exefs/`.
 5. **Check your Hosts in KaiVesper (`SW1` / `SW2` / `S2E`):**
    - Open **KaiVesper** on Switch 2 → **`Hosts`** tab (`[R]`).
@@ -147,9 +148,12 @@ Follow these steps in order for a smooth upgrade (your existing games and saves 
 ## Troubleshooting
 
 - **"The software was closed because an error occurred" immediately on launch:**
-  Because KaiVesper preserves the Host title's signed `main.npdm`, the loaded game inherits that Host's `SystemResourceSize` and service permissions (`SAC`). Some lightweight, demo, or free-to-play / always-online titles have restricted memory or service policies and may fail to boot larger games. Switch to a full-sized offline retail Host marked **`Auto Logo (Best)`** in the **Hosts** tab — and make sure your game folder uses loose **`exefs/`** (without `main.npdm`) rather than a legacy Host-specific `exefs.nsp`.
+  Because KaiVesper preserves the Host title's signed `main.npdm`, the loaded game inherits the Host's signed `KAC`/`ACID` kernel capabilities. With **`v0.7.0-beta` + rebuilt patched `kaiHEN 20261201.1`**, `Manual Logo`, `StartupUserAccount=0`, `VideoCapture=0`, single-language Hosts, and mismatched `RemoteMemorySize`/`SystemResourceSize` are now handled automatically! If a game still fails to boot:
+  1. Make sure you rebuilt patched `kaiHEN 20261201.1` with KaiVesper-Prep `v0.7.0-beta` and **rebooted Switch 2 once**.
+  2. Avoid NSO online-auth Hosts (`startAcc=2`) and titles requiring special hardware/CUDA/TensorRT kernel capabilities not granted by your Host's signed `KAC`.
+  3. Set **`Service Stand-in`** to **`ON + Log`** in **Saves & System**, re-activate the game, launch once, and inspect `SD:/vesper/standin.log` and `SD:/vesper/host_npdm_audit.txt`.
 - **Nintendo / Switch logos remain overlaid while the game plays:**
-  Your chosen Host title uses `logo_handling = Manual`. Open the **Hosts** tab in KaiVesper and choose a Host marked **`Auto Logo (Best)`**.
+  Keep **`Service Stand-in`** set to **`ON`** in **Saves & System** (`v0.7.0-beta` automatically calls `nn::oe::FinishStartupLogo()` on `Manual Logo` Hosts), or pick a Host marked **`Auto Logo (Best)`** in the **Hosts** tab.
 - **Switch 1 game freezes on the boot logo:**
   Make sure you selected a **64-bit Switch 1 Host** (`01...`) for 64-bit Switch 1 games (or a 32-bit Host for 32-bit titles), and use **KaiVesper-Prep** so any required `MountTemporaryStorage` `.ips32` patch is generated automatically.
 - **`Write failed: >4GB romfs.bin requires an exFAT microSD!`:**
@@ -159,7 +163,7 @@ Follow these steps in order for a smooth upgrade (your existing games and saves 
 - **Stock `kaiHEN` detected:**
   On-console FS installation and zero-reboot Hot-Swapping require a patched `kaiHEN` build with the `ro:dmnt` FS helper primitives.
 - **Diagnostic Logs:**
-  KaiVesper writes readable diagnostic logs to the microSD root (`vesper-install.log`, `vesper-discover.log`, `vesper-save.log`, `vesper-hosts.log`).
+  KaiVesper writes readable diagnostic logs to the microSD root (`vesper-install.log`, `vesper-discover.log`, `vesper-save.log`, `vesper-hosts.log`), plus `SD:/vesper/standin.log` (live `SM` / `MEM` / `SVC` trace) and `SD:/vesper/host_npdm_audit.txt` (Host NACP & read-only `erpt:r` summary) whenever **`Service Stand-in`** is set to **`ON + Log`**.
 
 ---
 
@@ -171,7 +175,7 @@ Starting with **`v0.5.0-beta`**, KaiVesper natively supports **`kaiHEN 20261201.
 
 Open **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-Prep)** → **`kaiHEN (Patch & Launch)`** tab:
 1. Click **`Patch & Build kaiHEN 20261201.1 (LFS + meta.bin + Civ)`** *(recommended, requires Docker)* — compiles official `ouncebrew/kaihen` (`20261201.1`) with KaiVesper's compatibility patch:
-   - **`exefs/meta.bin` dynamic `main.npdm` auto-merge** (`SystemResourceSize` & `MainThreadStackSize`),
+   - **`exefs/meta.bin` bidirectional dynamic `main.npdm` auto-merge** (`RemoteMemorySize`, `SystemResourceSize`, `MainThreadStackSize`, `EnableAliasRegionExtraSize`, XOM/ShadowStack cleanup, and SW1 address-space flags),
    - **PR #47 Switch 1 / Switch 2 Edition R-launch fix** (recommended for Civ VII Semi-Untethered),
    - **Loose-`exefs/` IPS patch support** for `.ips` / `.ips32` / `.pchtxt` mods,
    - Plus `20261201.1`'s native **`romfs.replace`**, **`kaihen.ini`**, and **FAT32 split `romfs.bin/`**!
@@ -179,7 +183,7 @@ Open **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-Prep)** → **`kai
 2. Pick your exploit mode right below:
    - **`SmileBASIC (PC / WSL2)`**: click **`Launch kaiHEN (SmileBASIC)`** (auto-updates `ns2jb` and displays the live `V=START(...)` command banner).
    - **`Civilization VII (Semi-Untethered / SD)`**: select your MicroSD drive and click **`Install kaiHEN to SD (Civ VII / Semi-Untethered)`** — installs `/kaihen/bootstrap.bin`, `/kaihen/bin/bootstrap.bin`, `/kaihen/bin/*`, `/kaihen/lib/*`, `system.json`, `/hbmenu.nro`, and `/kaihen/civswitchfs-skipcheck` (compatible with both `CivSwitchFS-kaiHEN` v1.1/v4/v5/v6 and `Civ-Autoloader`!).
-3. If upgrading from `v0.5.x` or `v0.3.x`, run 1-click **`Patch Existing SD Games`** in KaiVesper-Prep so `FinishStartupLogo` (including dynamic NRO titles), `MountTemporaryStorage -> RamDisk`, `MountCacheStorage -> RamDisk`, and `ProfanityFilter` bypass are pre-baked directly into `exefs/sdk`.
+3. If upgrading from `v0.6.x` / `v0.5.x` / `v0.3.x`, run 1-click **`Patch Existing SD Games`** in KaiVesper-Prep `v0.7.0-beta` so `FinishStartupLogo` (including dynamic NRO & `retab`/`retaa` titles), `MountTemporaryStorage -> RamDisk`, and BTI-safe `ProfanityFilter` bypass are cleanly applied (while leaving Cache storage persistent on microSD via SD Direct Saves).
 
 ### Option B — Manual CLI Build (Linux / macOS / WSL)
 
