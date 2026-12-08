@@ -19,6 +19,7 @@ SECTIONS
   . = 0;
   .text : {
     KEEP (*(.text.crt0))
+    KEEP (*(.text.rtld_wrap))
     *(.text .text.*)
   } :text
   .plt : { *(.plt .plt.*) } :text

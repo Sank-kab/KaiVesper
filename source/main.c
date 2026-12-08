@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "console_titles.h"
+#include "host_audit.h"
 #include "fs_discover.h"
 #include "fs_installer.h"
 #include "gui.h"
@@ -94,6 +95,9 @@ int main(int argc, char** argv) {
     bool opts_dirty = false;
 
     vesper_console_scan(cc);
+    if (kh.opts.standin_enabled && kh.opts.standin_debug) {
+        vesper_write_host_audit(cc);
+    }
     vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str, cc->selected_s2e_str);
 
     KaiVesperTab tab = TAB_LIBRARY;
@@ -339,6 +343,7 @@ int main(int argc, char** argv) {
             if (kh.sys_sel == 0) {
                 if (kh.opts.standin_enabled && !kh.opts.standin_debug) {
                     kh.opts.standin_debug = true;
+                    vesper_write_host_audit(cc);
                 } else if (kh.opts.standin_enabled && kh.opts.standin_debug) {
                     kh.opts.standin_enabled = false;
                     kh.opts.standin_debug = false;
@@ -657,11 +662,25 @@ int main(int argc, char** argv) {
                 } else if (kh.has_native_lfs) {
                     bool was_swap = false;
                     bool standin_inj = false;
+                    const VesperConsoleTitle* host_meta = vesper_console_find(cc, eff_tid_str);
+                    bool have_uid = (sv.user_count > 0 && sv.selected_user < sv.user_count);
+                    uint32_t virt_save = (p->req_save_mb > 64u) ? p->req_save_mb : 64u;
+                    uint32_t virt_cache = (p->req_cache_mb > 64u) ? p->req_cache_mb : 64u;
                     VesperStandinOpts sopts = {
                         .enable_standin = use_standin,
                         .enable_sd_saves = use_sd_saves,
                         .enable_aoc = use_standin,
-                        .enable_debug_log = use_standin && kh.opts.standin_debug
+                        .enable_debug_log = use_standin && kh.opts.standin_debug,
+                        .host_manual_logo = (host_meta && host_meta->logo_handling == 1),
+                        .host_no_vidcap = (host_meta && host_meta->logo_handling >= 0 && host_meta->video_capture == 0),
+                        .has_uid = have_uid,
+                        .host_app_tid = eff_app_tid,
+                        .target_tid = p->game_tid,
+                        .uid_lo = have_uid ? sv.users[sv.selected_user].uid.uid[0] : 0,
+                        .uid_hi = have_uid ? sv.users[sv.selected_user].uid.uid[1] : 0,
+                        .desired_lang_code = cc->system_lang_code,
+                        .virtual_save_mb = virt_save,
+                        .virtual_cache_mb = virt_cache
                     };
                     char saved_tid[17], saved_name[VESPER_MAX_NAME], disp_name[VESPER_MAX_NAME];
                     bool saved_sw1 = h->is_switch1;

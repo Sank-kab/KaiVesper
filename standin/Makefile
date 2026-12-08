@@ -19,7 +19,7 @@ else
 OUT := build
 PROBE :=
 endif
-ARCH := $(SWITCH2_CPU) -mtp=soft -fPIC
+ARCH := $(SWITCH2_CPU) -mbranch-protection=bti -mtp=soft -fPIC
 CFLAGS := $(ARCH) -std=gnu11 -O2 -Wall -Wextra -Werror -fvisibility=hidden \
     -ffunction-sections -fno-stack-protector -ffreestanding -MMD -MP \
     -D__SWITCH__ -D__SWITCH2__ $(PROBE) -I$(DEVKITPRO)/portlibs/switch2/include -I$(LIBOUNCE)/include

@@ -53,6 +53,8 @@ extern void nnDiagInitSdkAbortObserverHolder(void* holder, void (*obs)(const voi
     __asm__("_ZN2nn4diag32InitializeSdkAbortObserverHolderEPNS0_22SdkAbortObserverHolderEPFvRKNS0_12SdkAbortInfoEE") __attribute__((weak));
 extern void nnDiagRegisterSdkAbortObserver(void* holder)
     __asm__("_ZN2nn4diag24RegisterSdkAbortObserverEPNS0_22SdkAbortObserverHolderE") __attribute__((weak));
+extern void nnOeFinishStartupLogo(void)
+    __asm__("_ZN2nn2oe17FinishStartupLogoEv") __attribute__((weak));
 
 // hooks.s
 extern void standinEntry16(void);
@@ -61,10 +63,14 @@ extern void standinEntry17(void);
 extern void standinEntry18(void);
 extern void standinEntry21(void);
 extern void standinEntry22(void);
+extern void standinEntry08(void);
+extern void standinEntry0D(void);
+extern void standinEntry0F(void);
 extern void standinEntry26(void);
 extern void standinEntry07(void);
 extern void standinEntry01(void);
 extern void standinEntry1F(void);
+extern void standinEntry2C(void);
 extern void standinEntryBrk(void);
 extern u32 standinTrampolines[];
 #define MAX_SITES 128
@@ -77,6 +83,230 @@ __attribute__((used, visibility("hidden"))) volatile struct {
     u32 reserved;
     char log_path[128];
 } standinDebug = {"NX2STANDIN-DBG1", 0, 0, "/vesper/standin.log"};
+
+#define HST_FLAG_HAS_UID     (1u << 0)
+#define HST_FLAG_AUTO_LOGO   (1u << 1)
+#define HST_FLAG_SPOOF_LANG  (1u << 2)
+#define HST_FLAG_NO_VIDCAP   (1u << 3)
+#define HST_FLAG_VIRT_NACP   (1u << 4)
+#define HST_FLAG_HEN_SM      (1u << 5)
+
+/// Runtime Host/Target profile patched by KaiVesper so weak/mismatched Hosts
+/// (0 MB saves, StartupUserAccount=0, JP-only, manual logo, VideoCapture=0)
+/// can boot target games cleanly.
+__attribute__((used, visibility("hidden"))) volatile struct {
+    char magic[16];
+    u32 active;
+    u32 flags;
+    u64 host_tid;
+    u64 target_tid;
+    u64 uid_lo;
+    u64 uid_hi;
+    u64 desired_lang_code;
+    u32 virtual_save_mb;
+    u32 virtual_cache_mb;
+} standinHost = {"NX2STANDIN-HST1", 0, HST_FLAG_HEN_SM, 0, 0, 0, 0, 0, 64, 64};
+
+static Handle hen_sm_handle = INVALID_HANDLE;
+static u64 allowed_cpu_mask;
+static u64 allowed_prio_mask;
+static int standin_no_ro;
+static void dbgLogSm(const char* tag, const char* name, const char* extra);
+static void saveAnswerPlain(u8* m, u32 result, u32 session);
+static void saveAnswerDomain(u8* m, u32 result, const u8* raw, u32 raw_size, u32 object);
+
+/* --- Zero-ldr:ro ELF64 SDK symbol lookup & safe rtld interposition --- */
+typedef struct { s64 d_tag; u64 d_val; } Elf64DynLocal;
+typedef struct {
+    u32 st_name;
+    u8  st_info;
+    u8  st_other;
+    u16 st_shndx;
+    u64 st_value;
+    u64 st_size;
+} Elf64SymLocal;
+
+static u64 sdk_mod_base;
+static const Elf64SymLocal* sdk_symtab;
+static const char* sdk_strtab;
+static u32 sdk_sym_count;
+static int sdk_lookup_inited;
+
+static int strEqFull(const char* a, const char* b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+static void sdkInitLookupOnce(void) {
+    if (__atomic_exchange_n(&sdk_lookup_inited, 1, __ATOMIC_ACQ_REL)) return;
+    if (!nnSmGetServiceHandle) return;
+    MemoryInfo mi = {0};
+    u32 pg = 0;
+    if (R_FAILED(svcQueryMemory(&mi, &pg, (u64)(uintptr_t)nnSmGetServiceHandle)) ||
+        !(mi.perm & Perm_X) || !mi.size)
+        return;
+    const u64 base = mi.addr;
+    u64 mod0 = 0;
+    if (mi.perm & Perm_R) {
+        const u32 off = *(const u32*)(uintptr_t)(base + 4);
+        if (off >= 8 && off < 0x20000000u) mod0 = base + off;
+    } else {
+        /* XOM .text: MOD0 sits at the start of .rodata (Perm_R immediately following .text) */
+        MemoryInfo rmi = {0};
+        if (R_SUCCEEDED(svcQueryMemory(&rmi, &pg, base + mi.size)) && (rmi.perm & Perm_R) && rmi.size >= 0x20) {
+            for (u64 k = 0; k + 0x1C <= rmi.size && k < 0x1000; k += 4) {
+                if (*(const u32*)(uintptr_t)(rmi.addr + k) == 0x30444F4Du) {
+                    mod0 = rmi.addr + k;
+                    break;
+                }
+            }
+        }
+    }
+    if (!mod0) return;
+    MemoryInfo mmi = {0};
+    if (R_FAILED(svcQueryMemory(&mmi, &pg, mod0)) || !(mmi.perm & Perm_R)) return;
+    if (*(const u32*)(uintptr_t)mod0 != 0x30444F4Du) return;  // "MOD0"
+    const s32 dyn_rel = *(const s32*)(uintptr_t)(mod0 + 4);
+    const u64 dyn_addr = (u64)((s64)mod0 + (s64)dyn_rel);
+    MemoryInfo dmi = {0};
+    if (R_FAILED(svcQueryMemory(&dmi, &pg, dyn_addr)) || !(dmi.perm & Perm_R)) return;
+    const Elf64DynLocal* dyn = (const Elf64DynLocal*)(uintptr_t)dyn_addr;
+    u64 sym_off = 0, str_off = 0, hash_off = 0;
+    for (u32 k = 0; k < 128 && dyn[k].d_tag != 0; k++) {
+        if (dyn[k].d_tag == 4) hash_off = dyn[k].d_val;
+        else if (dyn[k].d_tag == 5) str_off = dyn[k].d_val;
+        else if (dyn[k].d_tag == 6) sym_off = dyn[k].d_val;
+    }
+    if (!sym_off || !str_off) return;
+    u32 nsyms = 0;
+    if (hash_off) {
+        const u32* htab = (const u32*)(uintptr_t)(base + hash_off);
+        nsyms = htab[1];
+    } else if (str_off > sym_off) {
+        nsyms = (u32)((str_off - sym_off) / sizeof(Elf64SymLocal));
+    }
+    if (!nsyms || nsyms > 0x100000u) return;
+    sdk_mod_base = base;
+    sdk_strtab = (const char*)(uintptr_t)(base + str_off);
+    sdk_sym_count = nsyms;
+    __atomic_store_n(&sdk_symtab, (const Elf64SymLocal*)(uintptr_t)(base + sym_off), __ATOMIC_RELEASE);
+}
+
+static void* sdkFindSym(const char* want) {
+    if (!__atomic_load_n(&sdk_symtab, __ATOMIC_ACQUIRE)) sdkInitLookupOnce();
+    const Elf64SymLocal* syms = __atomic_load_n(&sdk_symtab, __ATOMIC_ACQUIRE);
+    if (!syms || !sdk_strtab || !sdk_sym_count) return 0;
+    for (u32 i = 1; i < sdk_sym_count; i++) {
+        if (syms[i].st_shndx == 0 || !syms[i].st_value) continue;
+        if (strEqFull(sdk_strtab + syms[i].st_name, want)) {
+            return (void*)(uintptr_t)(sdk_mod_base + syms[i].st_value);
+        }
+    }
+    return 0;
+}
+
+/* Safe rtld interposition wrappers:
+ * - On normal Hosts (ldr:ro present): transparent passthrough to exefs/sdk.
+ * - On zero-ldr:ro Hosts (!patched): graceful weak-Host fallback without SVC hooks. */
+__attribute__((visibility("default"), used, section(".text.rtld_wrap")))
+u32 _ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE(const void* uid) {
+    typedef u32 (*Fn)(const void*);
+    static Fn real_fn;
+    if (!real_fn) real_fn = (Fn)sdkFindSym("_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE");
+    const u32 rc = real_fn ? real_fn(uid) : 0u;
+    if (rc && standin_no_ro && (standinHost.flags & HST_FLAG_VIRT_NACP)) return 0u;
+    return rc;
+}
+
+__attribute__((visibility("default"), used, section(".text.rtld_wrap")))
+u32 _ZN2nn3ngc15ProfanityFilter10InitializeEPvm(void* self, void* work, u64 sz) {
+    typedef u32 (*Fn)(void*, void*, u64);
+    static Fn real_fn;
+    if (!real_fn) real_fn = (Fn)sdkFindSym("_ZN2nn3ngc15ProfanityFilter10InitializeEPvm");
+    const u32 rc = real_fn ? real_fn(self, work, sz) : 0u;
+    if (rc && standin_no_ro) return 0u;
+    return rc;
+}
+
+__attribute__((visibility("default"), used, section(".text.rtld_wrap")))
+u32 _ZN2nn3ngc15ProfanityFilter10InitializeEPvmb(void* self, void* work, u64 sz, u8 flag) {
+    typedef u32 (*Fn)(void*, void*, u64, u8);
+    static Fn real_fn;
+    if (!real_fn) real_fn = (Fn)sdkFindSym("_ZN2nn3ngc15ProfanityFilter10InitializeEPvmb");
+    const u32 rc = real_fn ? real_fn(self, work, sz, flag) : 0u;
+    if (rc && standin_no_ro) return 0u;
+    return rc;
+}
+
+__attribute__((visibility("default"), used, section(".text.rtld_wrap")))
+u64 _ZN2nn2oe18GetDesiredLanguageEv(void) {
+    typedef u64 (*Fn)(void);
+    static Fn real_fn;
+    if (standin_no_ro && (standinHost.flags & HST_FLAG_SPOOF_LANG) && standinHost.desired_lang_code) {
+        return standinHost.desired_lang_code;
+    }
+    if (!real_fn) real_fn = (Fn)sdkFindSym("_ZN2nn2oe18GetDesiredLanguageEv");
+    return real_fn ? real_fn() : standinHost.desired_lang_code;
+}
+
+__attribute__((visibility("default"), used, section(".text.rtld_wrap")))
+u32 _ZN2nn7account18GetPreselectedUserEPNS0_3UidE(void* out_uid) {
+    typedef u32 (*Fn)(void*);
+    static Fn real_fn;
+    if (!real_fn) real_fn = (Fn)sdkFindSym("_ZN2nn7account18GetPreselectedUserEPNS0_3UidE");
+    const u32 rc = real_fn ? real_fn(out_uid) : 0x1e018196u;
+    if (rc && out_uid && standinHost.active && (standinHost.flags & HST_FLAG_HAS_UID)) {
+        u64* dst = (u64*)out_uid;
+        dst[0] = standinHost.uid_lo;
+        dst[1] = standinHost.uid_hi;
+        if (standinDebug.debug_log) dbgLogSm("SYNTH_UID", "rtld", "GetPreselectedUser");
+        return 0u;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default"), used, section(".text.rtld_wrap")))
+u32 _ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE(void* out_handle) {
+    typedef u32 (*Fn)(void*);
+    typedef u32 (*OpenUserFn)(void*, const u64*);
+    static Fn real_fn;
+    static OpenUserFn open_user_fn;
+    if (!real_fn) real_fn = (Fn)sdkFindSym("_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE");
+    const u32 rc = real_fn ? real_fn(out_handle) : 0x1e018196u;
+    if (rc && out_handle && standinHost.active && (standinHost.flags & HST_FLAG_HAS_UID)) {
+        if (!open_user_fn) open_user_fn = (OpenUserFn)sdkFindSym("_ZN2nn7account8OpenUserEPNS0_10UserHandleERKNS0_3UidE");
+        if (open_user_fn) {
+            const u64 uid[2] = { standinHost.uid_lo, standinHost.uid_hi };
+            const u32 orc = open_user_fn(out_handle, uid);
+            if (!orc) {
+                if (standinDebug.debug_log) dbgLogSm("SYNTH_UID", "rtld", "OpenPreselectedUser");
+                return 0u;
+            }
+        }
+    }
+    return rc;
+}
+
+__attribute__((visibility("default"), used, section(".text.rtld_wrap")))
+u8 _ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE(void* out_handle) {
+    typedef u8 (*Fn)(void*);
+    typedef u32 (*OpenUserFn)(void*, const u64*);
+    static Fn real_fn;
+    static OpenUserFn open_user_fn;
+    if (!real_fn) real_fn = (Fn)sdkFindSym("_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE");
+    const u8 ok = real_fn ? real_fn(out_handle) : 0u;
+    if (!ok && out_handle && standinHost.active && (standinHost.flags & HST_FLAG_HAS_UID)) {
+        if (!open_user_fn) open_user_fn = (OpenUserFn)sdkFindSym("_ZN2nn7account8OpenUserEPNS0_10UserHandleERKNS0_3UidE");
+        if (open_user_fn) {
+            const u64 uid[2] = { standinHost.uid_lo, standinHost.uid_hi };
+            if (open_user_fn(out_handle, uid) == 0u) {
+                if (standinDebug.debug_log) dbgLogSm("SYNTH_UID", "rtld", "TryOpenPreselectedUser");
+                return 1u;
+            }
+        }
+    }
+    return ok;
+}
 
 static u32 dbgPutHex(char* dst, u32 pos, u32 cap, u32 v);
 static void dbgLogSm(const char* tag, const char* name, const char* extra);
@@ -197,6 +427,7 @@ static int allowed(const char* name) {
 /// Whether the SDK may still be given the service in another form, so that
 /// the refusal is left as SM gave it.
 static int otherFormLikely(const char* name) {
+    if (starts(name, "bcat") || starts(name, "ldn")) return 0;
     u32 stem = 0;
     while (stem < 8 && name[stem] && name[stem] != ':') stem++;
     if (standinAllowed.count) {
@@ -218,13 +449,126 @@ static int otherFormLikely(const char* name) {
     const char* suffix = name + stem;
     return !__builtin_strcmp(suffix, ":a") || !__builtin_strcmp(suffix, ":s") ||
            !__builtin_strcmp(suffix, ":sys") || !__builtin_strcmp(suffix, ":m") ||
-           !__builtin_strcmp(suffix, ":r") || !__builtin_strcmp(suffix, ":e");
+           !__builtin_strcmp(suffix, ":r") || !__builtin_strcmp(suffix, ":e") ||
+           !__builtin_strcmp(suffix, ":su") || !__builtin_strcmp(suffix, ":sc") ||
+           !__builtin_strcmp(suffix, ":aa") || !__builtin_strcmp(suffix, ":u1");
+}
+
+/// Strictly offline / local hardware services allowed for Tier 2 real escalation
+/// via kaiHEN's henGetServiceManager(). Network & telemetry services (bsd:u, ssl,
+/// nifm:u, nsd:u, sfdnsres, prepo:u, erpt:c, friend:u, olsc:u, bcat:u, ldn:u)
+/// are intentionally EXCLUDED so a game never leaks online under a Host Title ID.
+static int henSmAllowed(const char* n) {
+    static const char* const safe[] = {
+        "hwopus", "mm:u", "pl:u", "pl:s", "mii:u", "mii:e", "ngc:u",
+        "nfp:user", "nfc:user", "nfc:mf:u",
+        "aud:u", "auddmg:u", "audsmx:u", "audren:u", "audout:u", "audin:u", "audctl",
+        "set", "set:sys", "set:cal", "time:u", "time:a",
+        "apm", "irs", "pcm", "grc:c", "caps:su", "caps:u",
+        "nvdrv", "nvdrv:a", "nvdrv:s", "vi:u", "vi:m", "vi:s", "gsv1", "hid"
+    };
+    for (u32 k = 0; k < sizeof safe / sizeof *safe; k++)
+        if (same8(n, safe[k])) return 1;
+    return 0;
+}
+
+/// Opens a real kernel session through HEN's borrowed SM proxy (preserving TLS).
+__attribute__((noinline)) static int henSmOpen(const char* name, u32* out_h) {
+    *out_h = 0;
+    if (hen_sm_handle == INVALID_HANDLE) return 0;
+    u8* t = tls();
+    u8 saved_tls[0x100];
+    for (u32 k = 0; k < 0x100; k++) saved_tls[k] = t[k];
+    zero(t, 0x100);
+    put32(t, 4);
+    put32(t + 4, 10);
+    put32(t + 16, 0x49434653u);
+    put32(t + 24, 1);  // sm::GetServiceHandle
+    for (u32 k = 0; k < 8; k++) t[32 + k] = (u8)name[k];
+    int ok = 0;
+    if (svcSendSyncRequest(hen_sm_handle) == 0) {
+        const u8* ans = payload(t, "SFCO");
+        const u32 said = ans ? rd32(ans + 8) : 1u;
+        if (!said && (rd32(t + 4) >> 31)) {
+            const u32 d = rd32(t + 8);
+            const u32 off = 12 + ((d & 1) ? 8 : 0) + 4 * ((d >> 1) & 15);
+            if (((d >> 5) & 15) >= 1 && off + 4 <= 0x100) {
+                *out_h = rd32(t + off);
+                ok = (*out_h != 0);
+            }
+        }
+    }
+    for (u32 k = 0; k < 0x100; k++) t[k] = saved_tls[k];
+    return ok;
+}
+
+/// On Switch 2 Hosts that expose aud:u instead of legacy audin:u/audout:u/audren:u,
+/// bridge directly via Host aud:u cmd 0/1/2 (identical kernel objects, zero escalation).
+__attribute__((noinline)) static int audBridgeOpen(u32 host_sm, int is_tipc, const char* name, u32* out_h) {
+    *out_h = 0;
+    u32 bridge_cmd = ~0u;
+    if (same8(name, "audin:u")) bridge_cmd = 0;
+    else if (same8(name, "audout:u")) bridge_cmd = 1;
+    else if (same8(name, "audren:u")) bridge_cmd = 2;
+    else return 0;
+
+    u8* t = tls();
+    u8 saved_tls[0x100];
+    for (u32 k = 0; k < 0x100; k++) saved_tls[k] = t[k];
+    int ok = 0;
+    u32 audu_h = 0;
+    zero(t, 0x100);
+    if (is_tipc) {
+        put32(t, 17);
+        put32(t + 4, 2);
+        const char an[8] = {'a','u','d',':','u',0,0,0};
+        for (u32 k = 0; k < 8; k++) t[8 + k] = (u8)an[k];
+    } else {
+        put32(t, 4);
+        put32(t + 4, 10);
+        put32(t + 16, 0x49434653u);
+        put32(t + 24, 1);
+        const char an[8] = {'a','u','d',':','u',0,0,0};
+        for (u32 k = 0; k < 8; k++) t[32 + k] = (u8)an[k];
+    }
+    if (svcSendSyncRequest(host_sm) == 0) {
+        const u8* ans = is_tipc ? 0 : payload(t, "SFCO");
+        const u32 said = is_tipc ? shortResult(t) : (ans ? rd32(ans + 8) : 1u);
+        if (!said && (rd32(t + 4) >> 31)) {
+            const u32 d = rd32(t + 8);
+            const u32 off = 12 + ((d & 1) ? 8 : 0) + 4 * ((d >> 1) & 15);
+            if (((d >> 5) & 15) >= 1 && off + 4 <= 0x100) audu_h = rd32(t + off);
+        }
+    }
+    if (audu_h) {
+        zero(t, 0x100);
+        put32(t, 4);
+        put32(t + 4, 8);
+        put32(t + 16, 0x49434653u);
+        put32(t + 24, bridge_cmd);
+        if (svcSendSyncRequest(audu_h) == 0) {
+            const u8* ans = payload(t, "SFCO");
+            const u32 said = ans ? rd32(ans + 8) : 1u;
+            if (!said && (rd32(t + 4) >> 31)) {
+                const u32 d = rd32(t + 8);
+                const u32 off = 12 + ((d & 1) ? 8 : 0) + 4 * ((d >> 1) & 15);
+                if (((d >> 5) & 15) >= 1 && off + 4 <= 0x100) {
+                    *out_h = rd32(t + off);
+                    ok = (*out_h != 0);
+                }
+            }
+        }
+        svcCloseHandle(audu_h);
+    }
+    for (u32 k = 0; k < 0x100; k++) t[k] = saved_tls[k];
+    return ok;
 }
 
 /// What such a service says when it has nothing, where "done" is wrong:
-/// bcat's file or folder isn't there.
-static u32 stoodResult(const char* service, int first, u32 in_bytes, int reads) {
+/// bcat's file or folder isn't there; nifm's offline request failed cleanly.
+static u32 stoodResult(const char* service, int first, u32 cmd, u32 in_bytes, int reads) {
     if (starts(service, "bcat") && !first && in_bytes >= 0x40 && !reads) return 0x147a;
+    if (starts(service, "nifm") && !first && cmd == 1) return 0x1686Eu;  // nifm::ResultNoInternet
     return 0;
 }
 /// Probes sm: directly (raw svcSendSyncRequest, preserving TLS) to check whether
@@ -236,7 +580,7 @@ __attribute__((noinline)) static int hostHasAltForm(u32 sm_h, int is_tipc, const
     u32 stem = 0;
     while (stem < 8 && name[stem] && name[stem] != ':') stem++;
     if (!stem) return 0;
-    static const char* const alts[] = {"", ":u", ":user", ":app", ":u0"};
+    static const char* const alts[] = {"", ":u", ":user", ":app", ":u0", ":u1", ":su", ":sc", ":c"};
     u8* t = tls();
     u8 saved_tls[0x100];
     for (u32 k = 0; k < 0x100; k++) saved_tls[k] = t[k];
@@ -350,6 +694,18 @@ static int stoodPlain(const char* service, int first, u32 cmd, u32* out0, u32* o
         if (cmd == 19) *out0 = 1;  // GetInterfaceVersion
         return 1;                  // IsUpdated/IsFullDatabase/GetCount/Get/BuildRandom/BuildDefault/SetInterfaceVersion
     }
+    if (starts(service, "nifm") && !first) {
+        if (cmd == 0) { *out0 = 1; return 1; }  // IRequest::GetRequestState -> 1 (Error/Offline)
+        if (cmd == 1) return 1;                 // IRequest::GetResult -> 0x1686E
+    }
+    if ((starts(service, "nfp:") || starts(service, "nfc:")) && !first) {
+        if (cmd == 1) { *out0 = 1; return 1; }  // GetState -> Initialized
+        if (cmd == 2 || cmd == 3) return 1;     // GetDeviceState / ListDevices -> 0
+    }
+    if (starts(service, "bcat") && !first && cmd == 2) {
+        *out0 = 1;  // IsDone -> true
+        return 1;
+    }
     if (starts(service, "bsd")) {
         static u32 events;
         switch (cmd) {
@@ -401,7 +757,7 @@ static u32 standinAnswer(u8* m, u32 h) {
         const u32 in_bytes = dom0 ? (u32)dom0[2] | (u32)dom0[3] << 8
                            : q ? (w1 & 0x3FF) * 4 - (u32)(q - m - 8)
                            : tipc ? (w1 & 0x3FF) * 4 : 0;
-        result = stoodResult(service, first0, in_bytes, reads);
+        result = stoodResult(service, first0, cmd, in_bytes, reads);
         if (standinDebug.debug_log) dbgLogIpc(service, cmd, domain, first0, result);
         if (domain && !reads && !result && !plain)
             object = 0x100 * (2 + (__atomic_fetch_add(&stood_objects, 1, __ATOMIC_RELAXED) & 0x3FFF));
@@ -445,7 +801,43 @@ static u32 standinAnswer(u8* m, u32 h) {
 /// module's, if the service is one to stand in for.
 /// Also tracks real aoc:u handles when AOC/Upgrade Pack redirection is active.
 #define AOC_MAX 8
-#define AOC_SYNTH_HANDLE 0x52000001u
+#define AOC_SYNTH_HANDLE    0x52000001u
+#define AOC_EVENT_HANDLE    0x52000002u
+#define HST_STORAGE_HANDLE  0x52000010u
+#define HST_ACCESSOR_HANDLE 0x52000011u
+#define HST_SYNTH_HANDLE(h) ((u32)(h) >= 0x52000001u && (u32)(h) <= 0x5200001Fu)
+
+static u32 app_oe_handles[4];
+static u32 app_proxy_handles[4];
+static u32 app_fn_handles[8];
+static u8  app_lock;
+static u8  auto_logo_sent;
+
+static void htrackAdd(u32* arr, u32 cap, u32 h) {
+    if (!h) return;
+    while (__atomic_test_and_set(&app_lock, __ATOMIC_ACQUIRE)) svcSleepThread(0);
+    for (u32 k = 0; k < cap; k++) {
+        if (arr[k] == h || !arr[k]) { arr[k] = h; break; }
+    }
+    __atomic_clear(&app_lock, __ATOMIC_RELEASE);
+}
+static int htrackHas(const u32* arr, u32 cap, u32 h) {
+    if (!h) return 0;
+    for (u32 k = 0; k < cap; k++) if (arr[k] == h) return 1;
+    return 0;
+}
+static void htrackDel(u32* arr, u32 cap, u32 h) {
+    if (!h) return;
+    while (__atomic_test_and_set(&app_lock, __ATOMIC_ACQUIRE)) svcSleepThread(0);
+    for (u32 k = 0; k < cap; k++) if (arr[k] == h) arr[k] = 0;
+    __atomic_clear(&app_lock, __ATOMIC_RELEASE);
+}
+static u32 extractFirstMoveHandle(const u8* m) {
+    if (!(rd32(m + 4) >> 31)) return 0;
+    const u32 d = rd32(m + 8);
+    const u32 off = 12 + ((d & 1) ? 8 : 0) + 4 * ((d >> 1) & 15);
+    return (((d >> 5) & 15) >= 1 && off + 4 <= 0x100) ? rd32(m + off) : 0;
+}
 __attribute__((used, visibility("hidden"))) volatile struct {
     char magic[16];
     u32 active;
@@ -497,6 +889,7 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
         for (u32 k = 0; k < 8; k++) name[k] = (char)q[16 + k];
     }
     const u32 req_cmd = q ? rd32(q + 8) : (type >= 16 ? type - 16 : 0);
+    const u32 req_arg0 = (q && q + 20 <= m + 0x100) ? rd32(q + 16) : 0;
     const u32 rc = user_buffer ? svcSendSyncRequestWithUserBuffer(m, size, h) : svcSendSyncRequest(h);
     if (rc) {
         if (standinDebug.debug_log && type != 2 && type != 15) dbgLogSvcErr("SVC_ERR", h, req_cmd, rc);
@@ -514,6 +907,29 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
         }
     }
     if (!valid_sm_name) {
+        if (standinHost.active) {
+            if (req_cmd == 0 && htrackHas(app_oe_handles, 4, h)) {
+                const u32 nh = extractFirstMoveHandle(m);
+                if (nh) htrackAdd(app_proxy_handles, 4, nh);
+            } else if (req_cmd == 20 && htrackHas(app_proxy_handles, 4, h)) {
+                const u32 nh = extractFirstMoveHandle(m);
+                if (nh) htrackAdd(app_fn_handles, 8, nh);
+            }
+            /* Auto-discover IApplicationFunctions opened by sdk before standinInit():
+             * PopLaunchParameter(cmd=1, kind=2) returning am::ResultNoData (0x480) on StartupUserAccount=0 Hosts! */
+            if (req_cmd == 1 && req_arg0 == 2u && (type == 4 || type == 6) &&
+                (standinHost.flags & HST_FLAG_HAS_UID)) {
+                const u8* ans = payload(m, "SFCO");
+                if (ans && rd32(ans + 8) == 0x00000480u) {
+                    const int is_dom = (ans >= m + 32);
+                    htrackAdd(app_fn_handles, 8, h);
+                    if (standinDebug.debug_log) dbgLogSm("SYNTH_UID", "appletOE", is_dom ? "autoPopDom" : "autoPopPlain");
+                    if (is_dom) saveAnswerDomain(m, 0, 0, 0, HST_STORAGE_HANDLE);
+                    else saveAnswerPlain(m, 0, HST_STORAGE_HANDLE);
+                    return rc;
+                }
+            }
+        }
         if (standinDebug.debug_log) {
             u32 res = 0;
             if (type == 4 || type == 6) {
@@ -528,6 +944,22 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
     }
     const u8* answer = payload(m, "SFCO");
     const u32 said = q ? (answer ? rd32(answer + 8) : 0) : shortResult(m);
+    if (!said && same8(name, "appletOE")) {
+        const u32 aoh = extractFirstMoveHandle(m);
+        if (aoh) htrackAdd(app_oe_handles, 4, aoh);
+    }
+    if (!said && (standinHost.flags & HST_FLAG_AUTO_LOGO) &&
+        (same8(name, "hid") || same8(name, "aud:u")) &&
+        nnOeFinishStartupLogo && !__atomic_load_n(&auto_logo_sent, __ATOMIC_RELAXED)) {
+        if (!__atomic_test_and_set(&auto_logo_sent, __ATOMIC_ACQ_REL)) {
+            u8* t = tls();
+            u8 saved_tls[0x100];
+            for (u32 k = 0; k < 0x100; k++) saved_tls[k] = t[k];
+            nnOeFinishStartupLogo();
+            for (u32 k = 0; k < 0x100; k++) t[k] = saved_tls[k];
+            if (standinDebug.debug_log) dbgLogSm("AUTO_LOGO", name, "FinishStartupLogo");
+        }
+    }
     if (standinDebug.debug_log) {
         if (!said) {
             dbgInstallHandlersOnce();
@@ -566,10 +998,8 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
     for (u32 k = 0; k < 8; k++)
         if (name[k] && (name[k] < 0x20 || name[k] >= 0x7F)) return rc;
     if (!name[0]) return rc;
-    if (neverStood(name)) {
-        if (standinDebug.debug_log) dbgLogSm("SKIP_CORE", name, 0);
-        return rc;
-    }
+
+    /* Tier 1a: check if Host itself permits a lower-privilege alt form */
     if (otherFormLikely(name)) {
         if (standinAllowed.count) {
             if (standinDebug.debug_log) dbgLogSm("SKIP_SAC", name, 0);
@@ -580,6 +1010,43 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
             if (standinDebug.debug_log) dbgLogSm("SKIP_ALT", name, alt);
             return rc;
         }
+    }
+
+    /* Tier 1b: Switch 2 aud:u cross-bridge for legacy audin:u/audout:u/audren:u */
+    {
+        u32 bridged = 0;
+        if (audBridgeOpen(h, !q, name, &bridged)) {
+            if (standinDebug.debug_log) {
+                dbgLogSm("BRIDGE", name, "aud:u");
+                dbgTrackHandle(bridged, name);
+            }
+            zero(m, 0x100);
+            put32(m + 8, 1u << 5), put32(m + 12, bridged);
+            if (q) put32(m + 4, 0x80000000u | 8), put32(m + 16, 0x4F434653);
+            else put32(m + 4, 0x80000000u | 1);
+            return rc;
+        }
+    }
+
+    /* Tier 2 (BEFORE neverStood): allowlisted offline/hardware real escalation via HEN SM */
+    if ((standinHost.flags & HST_FLAG_HEN_SM) && hen_sm_handle != INVALID_HANDLE && henSmAllowed(name)) {
+        u32 real_h = 0;
+        if (henSmOpen(name, &real_h)) {
+            if (standinDebug.debug_log) {
+                dbgLogSm("ESCALATED", name, "hen_sm");
+                dbgTrackHandle(real_h, name);
+            }
+            zero(m, 0x100);
+            put32(m + 8, 1u << 5), put32(m + 12, real_h);
+            if (q) put32(m + 4, 0x80000000u | 8), put32(m + 16, 0x4F434653);
+            else put32(m + 4, 0x80000000u | 1);
+            return rc;
+        }
+    }
+
+    if (neverStood(name)) {
+        if (standinDebug.debug_log) dbgLogSm("SKIP_CORE", name, 0);
+        return rc;
     }
 
     u32 index = __atomic_load_n(&stood_count, __ATOMIC_RELAXED);
@@ -1177,7 +1644,10 @@ static int saveUser(u64 lo, u64 hi) {
         u32 n = 0;
         for (; standinSaves.dir[n] && n < sizeof standinSaves.dir - 1; n++) p[n] = standinSaves.dir[n];
         p[n++] = '/';
-        if (!lo && (hi & 0xFFu) == 3) {
+        if (!lo && (hi & 0xFFu) == 2) {
+            static const char s[] = "bcat";
+            for (u32 i = 0; s[i]; i++) p[n++] = s[i];
+        } else if (!lo && (hi & 0xFFu) == 3) {
             static const char s[] = "device";
             for (u32 i = 0; s[i]; i++) p[n++] = s[i];
         } else if (!lo && (hi & 0xFFu) == 4) {
@@ -1280,10 +1750,19 @@ static int saveAsked(const u8* raw, u64* lo, u64* hi) {
     const u64 program = rd64(attr);
     const u8 space = raw[0];
     const u8 stype = attr[0x20];
-    if (program && standinSaves.title && program != standinSaves.title) return 0;
+    if (program) {
+        const u64 t0 = standinSaves.title;
+        const u64 t1 = standinHost.host_tid;
+        const u64 t2 = standinHost.target_tid;
+        if ((t0 || t1 || t2) && program != t0 && program != t1 && program != t2) return 0;
+    }
     if (space == 1 && stype == 1 && !attr[0x21] && !attr[0x22] && !attr[0x23]) {
         *lo = rd64(attr + 8), *hi = rd64(attr + 16);
         return (*lo | *hi) != 0;
+    }
+    if (space == 1 && stype == 2) {
+        *lo = 0, *hi = 2;
+        return 1;
     }
     if (space == 1 && stype == 3) {
         *lo = 0, *hi = 3;
@@ -1419,7 +1898,8 @@ __attribute__((noinline)) static int aocTry(u8* m, u64 size, u32 h, int user_buf
         if (req.meta.num_recv_buffers > 0) {
             dst = (u8*)hipcGetBufferAddress(&req.data.recv_buffers[0]);
             dst_sz = hipcGetBufferSize(&req.data.recv_buffers[0]);
-        } else if (req.meta.num_recv_statics > 0 && req.data.recv_list) {
+        }
+        if ((!dst || !dst_sz) && req.meta.num_recv_statics > 0 && req.data.recv_list) {
             dst = (u8*)(uintptr_t)((u64)req.data.recv_list[0].address_low | ((u64)req.data.recv_list[0].address_high << 32));
             dst_sz = req.data.recv_list[0].size;
         }
@@ -1429,6 +1909,15 @@ __attribute__((noinline)) static int aocTry(u8* m, u64 size, u32 h, int user_buf
         put32(raw, n), raw_size = 4;
     } else if (cmd == 6 || cmd == 7 || cmd == 11 || cmd == 12 || cmd == 50) {
         raw_size = 0;
+    } else if (synth && cmd == 8) {
+        /* GetAddOnContentListChangedEvent: return a valid non-signaled copy handle */
+        zero(m, 0x100);
+        put32(m + 4, 0x80000000u | 8);
+        put32(m + 8, 1u << 1);  // 1 copy handle
+        put32(m + 12, AOC_EVENT_HANDLE);
+        put32(m + 16, SFCO);
+        *out = 0;
+        return 1;
     } else if (!synth) {
         return 0;  // let real aoc:u answer events / other queries
     }
@@ -1442,6 +1931,259 @@ __attribute__((noinline)) static int aocTry(u8* m, u64 size, u32 h, int user_buf
     }
     *out = 0;
     return 1;
+}
+
+/// Issues IApplicationFunctions::NotifyRunning (cmd 40) once when running on a
+/// Manual-Logo Host (logo_handling == 1) so the game never hangs behind the startup logo.
+__attribute__((noinline)) static void appAutoNotifyRunning(u32 app_fn_h) {
+    if (!(standinHost.flags & HST_FLAG_AUTO_LOGO)) return;
+    if (__atomic_test_and_set(&auto_logo_sent, __ATOMIC_ACQ_REL)) return;
+    u8* t = tls();
+    u8 saved_tls[0x100];
+    for (u32 k = 0; k < 0x100; k++) saved_tls[k] = t[k];
+    zero(t, 0x100);
+    put32(t, 4);
+    put32(t + 4, 8);
+    put32(t + 16, SFCI);
+    put32(t + 24, 40);  // NotifyRunning
+    svcSendSyncRequest(app_fn_h);
+    for (u32 k = 0; k < 0x100; k++) t[k] = saved_tls[k];
+}
+
+static void hstWriteAccountParam(HipcParsedRequest* req, u64 off) {
+    u8* dst = 0;
+    u64 dst_sz = 0;
+    if (req->meta.num_recv_buffers > 0) {
+        dst = (u8*)hipcGetBufferAddress(&req->data.recv_buffers[0]);
+        dst_sz = hipcGetBufferSize(&req->data.recv_buffers[0]);
+    }
+    if ((!dst || !dst_sz) && req->meta.num_recv_statics > 0 && req->data.recv_list) {
+        dst = (u8*)(uintptr_t)((u64)req->data.recv_list[0].address_low |
+                               ((u64)req->data.recv_list[0].address_high << 32));
+        dst_sz = req->data.recv_list[0].size;
+    }
+    u8 param[0x88];
+    zero(param, sizeof param);
+    put32(param + 0x00, 0xC79497CAu);  // AccountLaunchParameter magic
+    put32(param + 0x04, 1u);           // is_account_selected = 1
+    put32(param + 0x08, (u32)(standinHost.uid_lo & 0xFFFFFFFFull));
+    put32(param + 0x0C, (u32)(standinHost.uid_lo >> 32));
+    put32(param + 0x10, (u32)(standinHost.uid_hi & 0xFFFFFFFFull));
+    put32(param + 0x14, (u32)(standinHost.uid_hi >> 32));
+    if (dst && off < sizeof param) {
+        u64 avail = sizeof param - off;
+        if (dst_sz > avail) dst_sz = avail;
+        for (u64 k = 0; k < dst_sz; k++) dst[k] = param[off + k];
+    }
+    if (standinDebug.debug_log) dbgLogSm("SYNTH_UID", "IStorage", dst && dst_sz ? "ReadOK" : "ReadNULL");
+}
+
+static void hstHandleControl(u8* m, u32 h) {
+    const u8* q = payload(m, "SFCI");
+    const u32 cmd = q ? rd32(q + 8) : ~0u;
+    if (cmd == 2) {  // CloneCurrentObject
+        saveAnswerPlain(m, 0, h);
+        return;
+    }
+    zero(m, 0x100);
+    put32(m + 4, 10);
+    put32(m + 16, SFCO);
+    if (cmd == 3) put32(m + 32, 0x1000u);      // QueryPointerBufferSize -> 4096 B
+    else if (cmd == 0) put32(m + 32, 0x100u);  // ConvertCurrentObjectToDomain
+}
+
+/// Intercepts appletOE IApplicationFunctions (verified HOS cmd IDs 1, 20, 21, 25,
+/// 26, 27, 28, 40, 65-67) and synthetic PreselectedUser IStorage / IStorageAccessor
+/// handles (both Plain and Domain sessions!) so weak Hosts boot cleanly.
+__attribute__((noinline)) static int appFnTry(u8* m, u64 size, u32 h, int user_buffer, u32* out) {
+    const u32 type = rd32(m) & 0xFFFF;
+    if (h == HST_STORAGE_HANDLE) {
+        if (type == 2 || type == 15) { *out = 0xF601u; return 1; }
+        if (type == 5 || type == 7) { hstHandleControl(m, h); *out = 0; return 1; }
+        if (type != 4 && type != 6) return 0;
+        const u8* q = payload(m, "SFCI");
+        const u32 cmd = q ? rd32(q + 8) : ~0u;
+        if (cmd == 0) saveAnswerPlain(m, 0, HST_ACCESSOR_HANDLE);
+        else saveAnswerPlain(m, 0, 0);
+        *out = 0;
+        return 1;
+    }
+    if (h == HST_ACCESSOR_HANDLE) {
+        if (type == 2 || type == 15) { *out = 0xF601u; return 1; }
+        if (type == 5 || type == 7) { hstHandleControl(m, h); *out = 0; return 1; }
+        if (type != 4 && type != 6) return 0;
+        HipcParsedRequest req = hipcParseRequest(m);
+        u8* d = saveData(m, &req);
+        const u64 limit = user_buffer ? size : 0x100;
+        const u8* end = (const u8*)req.data.data_words + 4 * req.meta.num_data_words;
+        if (end > m + limit || d + 16 > end || rd32(d) != SFCI) return 0;
+        const u32 cmd = rd32(d + 8);
+        if (cmd == 0) {  // IStorageAccessor::GetSize -> s64 0x88
+            zero(m, 0x100);
+            put32(m + 4, 10);
+            put32(m + 16, SFCO);
+            put32(m + 32, 0x88u);
+            put32(m + 36, 0);
+            *out = 0;
+            return 1;
+        }
+        if (cmd == 11 && d + 24 <= end) {  // IStorageAccessor::Read(s64 offset)
+            hstWriteAccountParam(&req, rd64(d + 16));
+            saveAnswerPlain(m, 0, 0);
+            *out = 0;
+            return 1;
+        }
+        saveAnswerPlain(m, 0, 0);
+        *out = 0;
+        return 1;
+    }
+
+    if (!standinHost.active || (type != 4 && type != 6)) return 0;
+    if (!htrackHas(app_fn_handles, 8, h)) return 0;
+
+    HipcParsedRequest req = hipcParseRequest(m);
+    u8* d = saveData(m, &req);
+    const u64 limit = user_buffer ? size : 0x100;
+    const u8* end = (const u8*)req.data.data_words + 4 * req.meta.num_data_words;
+    if (end > m + limit || d + 16 > end) return 0;
+
+    /* Domain session sub-object dispatch for synthetic HST_STORAGE_HANDLE / HST_ACCESSOR_HANDLE */
+    if (rd32(d) != SFCI && d + 16 <= end) {
+        const u8 dom_cmd = d[0];
+        const u32 dom_obj = rd32(d + 4);
+        if (dom_obj == HST_STORAGE_HANDLE || dom_obj == HST_ACCESSOR_HANDLE) {
+            if (dom_cmd == 2) {  // Domain Close
+                saveAnswerDomain(m, 0, 0, 0, 0);
+                *out = 0;
+                return 1;
+            }
+            if (dom_cmd == 1 && d + 32 <= end && rd32(d + 16) == SFCI) {
+                const u32 cmd = rd32(d + 24);
+                if (dom_obj == HST_STORAGE_HANDLE) {
+                    if (cmd == 0) saveAnswerDomain(m, 0, 0, 0, HST_ACCESSOR_HANDLE);
+                    else saveAnswerDomain(m, 0, 0, 0, 0);
+                    *out = 0;
+                    return 1;
+                }
+                if (dom_obj == HST_ACCESSOR_HANDLE) {
+                    if (cmd == 0) {
+                        u8 sz8[8] = {0x88, 0, 0, 0, 0, 0, 0, 0};
+                        saveAnswerDomain(m, 0, sz8, 8, 0);
+                        *out = 0;
+                        return 1;
+                    }
+                    if (cmd == 11 && d + 40 <= end) {
+                        hstWriteAccountParam(&req, rd64(d + 32));
+                        saveAnswerDomain(m, 0, 0, 0, 0);
+                        *out = 0;
+                        return 1;
+                    }
+                    saveAnswerDomain(m, 0, 0, 0, 0);
+                    *out = 0;
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (rd32(d) != SFCI) return 0;
+    const u32 cmd = rd32(d + 8);
+
+    if (cmd == 40) {
+        __atomic_store_n(&auto_logo_sent, 1, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if ((standinHost.flags & HST_FLAG_AUTO_LOGO) && !__atomic_load_n(&auto_logo_sent, __ATOMIC_RELAXED)) {
+        appAutoNotifyRunning(h);
+    }
+
+    /* cmd 1: PopLaunchParameter(u32 kind) — synthesize PreselectedUser (kind==2) if Host returns empty */
+    if (cmd == 1 && (standinHost.flags & HST_FLAG_HAS_UID) && d + 20 <= end && rd32(d + 16) == 2u) {
+        const u32 rc = user_buffer ? svcSendSyncRequestWithUserBuffer(m, size, h) : svcSendSyncRequest(h);
+        if (rc == 0) {
+            const u8* ans = payload(m, "SFCO");
+            const u32 said = ans ? rd32(ans + 8) : 1u;
+            if (said != 0) {
+                if (standinDebug.debug_log) dbgLogSm("SYNTH_UID", "appletOE", "PopLaunchParam");
+                saveAnswerPlain(m, 0, HST_STORAGE_HANDLE);
+            }
+        }
+        *out = rc;
+        return 1;
+    }
+
+    /* cmd 20: EnsureSaveData -> return 0 (required_size = 0) when SD Direct Saves is active */
+    if (cmd == 20 && save_state == 1) {
+        zero(m, 0x100);
+        put32(m + 4, 10);
+        put32(m + 16, SFCO);
+        *out = 0;
+        return 1;
+    }
+
+    /* cmd 21: GetDesiredLanguage -> return real system language code on single-lang/JP Hosts */
+    if (cmd == 21 && (standinHost.flags & HST_FLAG_SPOOF_LANG) && standinHost.desired_lang_code) {
+        zero(m, 0x100);
+        put32(m + 4, 10);
+        put32(m + 16, SFCO);
+        put32(m + 32, (u32)(standinHost.desired_lang_code & 0xFFFFFFFFull));
+        put32(m + 36, (u32)(standinHost.desired_lang_code >> 32));
+        *out = 0;
+        return 1;
+    }
+
+    /* cmd 25: ExtendSaveData -> return 0 when SD Direct Saves is active */
+    if (cmd == 25 && save_state == 1) {
+        saveAnswerPlain(m, 0, 0);
+        *out = 0;
+        return 1;
+    }
+
+    /* cmd 26 (GetSaveDataSize) & cmd 28 (GetSaveDataSizeMax) -> virtual quota when SD Direct Saves is active */
+    if ((cmd == 26 || cmd == 28) && save_state == 1) {
+        const u64 sm = (u64)(standinHost.virtual_save_mb ? standinHost.virtual_save_mb : 64u) << 20;
+        const u64 jm = 4ull << 20;
+        zero(m, 0x100);
+        put32(m + 4, 12);
+        put32(m + 16, SFCO);
+        put32(m + 32, (u32)(sm & 0xFFFFFFFFull));
+        put32(m + 36, (u32)(sm >> 32));
+        put32(m + 40, (u32)(jm & 0xFFFFFFFFull));
+        put32(m + 44, (u32)(jm >> 32));
+        *out = 0;
+        return 1;
+    }
+
+    /* cmd 27: CreateCacheStorage -> pre-create SD cache dir and return success */
+    if (cmd == 27 && save_state == 1) {
+        const u32 cidx = (d + 20 <= end) ? (rd32(d + 16) & 0xFFFFu) : 0u;
+        saveUser(0, 5u | ((u64)cidx << 8));
+        zero(m, 0x100);
+        put32(m + 4, 12);
+        put32(m + 16, SFCO);
+        put32(m + 32, 1u);  // target = SdCard / valid
+        *out = 0;
+        return 1;
+    }
+
+    /* cmd 65/66/67: GamePlayRecording on VideoCaptureMode==0 Hosts */
+    if ((cmd == 65 || cmd == 66 || cmd == 67) && (standinHost.flags & HST_FLAG_NO_VIDCAP)) {
+        const u32 rc = user_buffer ? svcSendSyncRequestWithUserBuffer(m, size, h) : svcSendSyncRequest(h);
+        if (rc == 0) {
+            const u8* ans = payload(m, "SFCO");
+            const u32 said = ans ? rd32(ans + 8) : 0;
+            if (said != 0) {
+                zero(m, 0x100);
+                put32(m + 4, 10);
+                put32(m + 16, SFCO);
+            }
+        }
+        *out = rc;
+        return 1;
+    }
+
+    return 0;
 }
 
 static u32 saveSend(u8* m, u64 size, Handle to, int user_buffer) {
@@ -1463,6 +2205,7 @@ __attribute__((noinline)) static u32 saveDomain(u8* m, u64 size, int user_buffer
     char paths[2][0x301];
     const int fs = save_slots[at].kind == SaveFs;
     const Handle real = fs ? save_sd : save_slots[at].real;
+    const u32 fs_cmd = (fs && rd32(d + 16) == SFCI) ? rd32(d + 24) : ~0u;
     // the domain's 16 bytes out: what follows them moved down, four words fewer
     u32 lists = req->meta.num_recv_statics;
     if (lists == HIPC_AUTO_RECV_STATIC) lists = 1;
@@ -1494,6 +2237,20 @@ __attribute__((noinline)) static u32 saveDomain(u8* m, u64 size, int user_buffer
         raw_size = had < 0 ? 0 : had > (s64)sizeof raw ? (u32)sizeof raw : (u32)had;
         if (s + 16 + raw_size > m + limit) raw_size = 0;
         for (u32 k = 0; k < raw_size; k++) raw[k] = s[16 + k];
+    }
+    if (fs) {
+        /* Clamp GetFreeSpaceSize (11) / GetTotalSpaceSize (12) to 256 MiB to avoid 32-bit overflow on large SD cards */
+        if (!result && (fs_cmd == 11 || fs_cmd == 12) && raw_size >= 8) {
+            const u64 sp = rd64(raw);
+            if (sp > 0x10000000ull) {
+                put32(raw, 0x10000000u);
+                put32(raw + 4, 0);
+            }
+        }
+        /* Suppress UnsupportedOperation only on transactional save cmds (>= 16); never alter cmd 13/14! */
+        if (result && fs_cmd >= 16 && fs_cmd != ~0u && (result & 0x1FFu) == 2u && ((result >> 9) & 0x1FFFu) >= 6000u) {
+            result = 0;
+        }
     }
     if (answer.num_move_handles) {
         const Handle given = answer.move_handles[0];
@@ -1533,12 +2290,32 @@ __attribute__((noinline)) static u32 saveSession(u8* m, u64 size, int user_buffe
         saveAnswerPlain(m, SAVE_NONE, 0);
         return 0;
     }
+    const u8* dreq = saveData(m, &req);
+    const u64 limit = user_buffer ? size : 0x100;
+    const u32 fs_cmd = (dreq + 16 <= m + limit && rd32(dreq) == SFCI) ? rd32(dreq + 8) : ~0u;
     char paths[2][0x301];
     if (!savePaths(&req, save_users[save_slots[at].user % SAVE_USERS].prefix, paths)) {
         saveAnswerPlain(m, SAVE_NONE, 0);
         return 0;
     }
-    return saveSend(m, size, save_sd, user_buffer);
+    const u32 rc = saveSend(m, size, save_sd, user_buffer);
+    if (!rc && (fs_cmd == 11 || fs_cmd == 12 || (fs_cmd >= 16 && fs_cmd != ~0u))) {
+        const HipcResponse ans = hipcParseResponse(m);
+        u8* words = (u8*)ans.data_words;
+        u8* s = m + (((u64)(words - m) + 15) & ~15ull);
+        if (s + 16 <= m + limit && rd32(s) == SFCO) {
+            const u32 res = rd32(s + 8);
+            if (!res && (fs_cmd == 11 || fs_cmd == 12) && s + 24 <= m + limit) {
+                if (rd64(s + 16) > 0x10000000ull) {
+                    put32(s + 16, 0x10000000u);
+                    put32(s + 20, 0);
+                }
+            } else if (res && fs_cmd >= 16 && (res & 0x1FFu) == 2u && ((res >> 9) & 0x1FFFu) >= 6000u) {
+                put32(s + 8, 0);
+            }
+        }
+    }
+    return rc;
 }
 
 /// A request the SDK sends, looked at for the saves. 1: answered here (*out is
@@ -1594,7 +2371,7 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
                 }
             }
         }
-        if (aoc_sd_ok && cmd == 205 && standinAoc.p0_romfs[0] && bare && d + 17 <= end) {
+        if (aoc_sd_ok && (cmd == 205 || cmd == 212) && standinAoc.p0_romfs[0] && bare && d + 17 <= end) {
             const u8 pidx = d[16];
             if (pidx == 0 || pidx == 1) {
                 Handle fh = INVALID_HANDLE;
@@ -1608,6 +2385,26 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
             }
         }
         if (!save_state) return 0;
+        /* Save lifecycle virtualization on 0-MB / Demo Hosts (Create=22, Delete=25/28, Extend=32) */
+        if (save_state == 1 && bare && (cmd == 22 || cmd == 25 || cmd == 28 || cmd == 32)) {
+            if (cmd == 22 && d + 16 + 0x40 <= end) {
+                /* CreateSaveDataFileSystem(SaveDataAttribute@+0, CreationInfo@+0x40, MetaInfo@+0x68) */
+                u8 fake_req[0x48];
+                fake_req[0] = 1;
+                for (u32 k = 1; k < 8; k++) fake_req[k] = 0;
+                for (u32 k = 0; k < 0x40; k++) fake_req[8 + k] = d[16 + k];
+                if (saveAsked(fake_req, &lo, &hi)) {
+                    saveUser(lo, hi);
+                    saveAnswerPlain(m, 0, 0);
+                    *out = 0;
+                    return 1;
+                }
+            } else if ((cmd == 25 || cmd == 28 || cmd == 32) && (standinHost.flags & HST_FLAG_VIRT_NACP)) {
+                saveAnswerPlain(m, 0, 0);
+                *out = 0;
+                return 1;
+            }
+        }
         if ((cmd != 51 && cmd != 53) || !bare || d + 16 + 0x48 > end || d + 16 + 0x48 + 16 < end || !saveAsked(d + 16, &lo, &hi)) return 0;
         const int user = save_state == 1 ? saveUser(lo, hi) : -1;
         const int slot = user < 0 ? -1 : saveSlot(SaveFs, (u8)user, 0);
@@ -1656,7 +2453,7 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
             }
         }
     }
-    if (aoc_sd_ok && cmd == 205 && standinAoc.p0_romfs[0] && bare && !d[1] && d + 33 <= end) {
+    if (aoc_sd_ok && (cmd == 205 || cmd == 212) && standinAoc.p0_romfs[0] && bare && !d[1] && d + 33 <= end) {
         const u8 pidx = d[32];
         if (pidx == 0 || pidx == 1) {
             Handle fh = INVALID_HANDLE;
@@ -1670,6 +2467,24 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
         }
     }
     if (!save_state) return 0;
+    if (save_state == 1 && bare && !d[1] && (cmd == 22 || cmd == 25 || cmd == 28 || cmd == 32)) {
+        if (cmd == 22 && d + 32 + 0x40 <= end) {
+            u8 fake_req[0x48];
+            fake_req[0] = 1;
+            for (u32 k = 1; k < 8; k++) fake_req[k] = 0;
+            for (u32 k = 0; k < 0x40; k++) fake_req[8 + k] = d[32 + k];
+            if (saveAsked(fake_req, &lo, &hi)) {
+                saveUser(lo, hi);
+                saveAnswerDomain(m, 0, 0, 0, 0);
+                *out = 0;
+                return 1;
+            }
+        } else if ((cmd == 25 || cmd == 28 || cmd == 32) && (standinHost.flags & HST_FLAG_VIRT_NACP)) {
+            saveAnswerDomain(m, 0, 0, 0, 0);
+            *out = 0;
+            return 1;
+        }
+    }
     // (in a domain: no object brought, and the header's own count of what follows it: the request's 16 bytes and the 0x48)
     if ((cmd != 51 && cmd != 53) || !bare || d[1] || (d[2] | d[3] << 8) != 0x58 || d + 32 + 0x48 > end || !saveAsked(d + 32, &lo, &hi)) return 0;
     const int user = save_state == 1 ? saveUser(lo, hi) : -1;
@@ -1710,6 +2525,20 @@ __asm__(".section .text.pad9, \"ax\"\n"
 extern const u32 standinPad9[];
 #endif
 #endif
+/// Picks the nearest set bit in a 64-bit capability mask (for deterministic thread clamping).
+static s32 clampBitToMask(s32 want, u64 mask) {
+    if (!mask) return want;
+    if (want >= 0 && want < 64 && ((mask >> want) & 1ull)) return want;
+    s32 best = -1, best_d = 1000;
+    for (s32 b = 0; b < 64; b++) {
+        if ((mask >> b) & 1ull) {
+            s32 d = want >= b ? (want - b) : (b - want);
+            if (d < best_d) { best_d = d; best = b; }
+        }
+    }
+    return best >= 0 ? best : want;
+}
+
 /// A patched system call: r holds x0-x7 in, and x0-x7 out.
 __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
 #if defined(STANDIN_DIAG) && (STANDIN_DIAG == 2 || STANDIN_DIAG >= 4)
@@ -1734,6 +2563,7 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
         const u32 h = (u32)r[0];
         u32 saved = 0;
         if (STOOD_HANDLE(h)) r[0] = standinAnswer(tls(), h);
+        else if (appFnTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
         else if (aocTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
         else if (savesTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
         else r[0] = sendReal(tls(), 0x100, h, 0);
@@ -1744,16 +2574,21 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
         u8* m = (u8*)r[0];
         u32 saved = 0;
         if (STOOD_HANDLE(h)) r[0] = standinAnswer(m, h);
+        else if (r[1] >= 0x100 && appFnTry(m, r[1], h, 1, &saved)) r[0] = saved;
         else if (r[1] >= 0x100 && aocTry(m, r[1], h, 1, &saved)) r[0] = saved;
         else if (r[1] >= 0x100 && savesTry(m, r[1], h, 1, &saved)) r[0] = saved;
         else r[0] = sendReal(m, r[1], h, 1);
         return;
     }
-    case 0x16:
-        if ((u32)r[0] == AOC_SYNTH_HANDLE) { r[0] = 0; return; }
-        aocTrackDel((u32)r[0]);
-        if (SAVE_HANDLE(r[0])) {  // the save's file system or AOC storage closed
-            const u32 at = (u32)r[0] & 0xFFFF;
+    case 0x16: {
+        const u32 h = (u32)r[0];
+        if (HST_SYNTH_HANDLE(h)) { r[0] = 0; return; }
+        aocTrackDel(h);
+        htrackDel(app_oe_handles, 4, h);
+        htrackDel(app_proxy_handles, 4, h);
+        htrackDel(app_fn_handles, 8, h);
+        if (SAVE_HANDLE(h)) {  // the save's file system or AOC storage closed
+            const u32 at = h & 0xFFFF;
             if (at < SAVE_SLOTS) {
                 saveTake();
                 const u8 kind = save_slots[at].kind;
@@ -1765,13 +2600,14 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
             r[0] = 0;
             return;
         }
-        r[0] = STOOD_HANDLE(r[0]) ? 0 : svcCloseHandle((Handle)r[0]);
+        r[0] = STOOD_HANDLE(h) ? 0 : svcCloseHandle((Handle)h);
         return;
+    }
     case 0x12:
-        r[0] = STOOD_HANDLE(r[0]) ? 0 : svcClearEvent((Handle)r[0]);
+        r[0] = (STOOD_HANDLE(r[0]) || HST_SYNTH_HANDLE(r[0])) ? 0 : svcClearEvent((Handle)r[0]);
         return;
     case 0x17:
-        r[0] = STOOD_HANDLE(r[0]) ? 0 : svcResetSignal((Handle)r[0]);
+        r[0] = (STOOD_HANDLE(r[0]) || HST_SYNTH_HANDLE(r[0])) ? 0 : svcResetSignal((Handle)r[0]);
         return;
     case 0x18: {  // in: x1 handles, w2 count, x3 timeout; out: w0 result, w1 index
         const u32* all = (const u32*)r[1];
@@ -1779,7 +2615,7 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
         u32 real[64], place[64], used = 0, mine = 0;
         if (all && count > 0 && count <= 64) {
             for (s32 k = 0; k < count; k++) {
-                if (STOOD_HANDLE(all[k])) mine++;
+                if (STOOD_HANDLE(all[k]) || HST_SYNTH_HANDLE(all[k])) mine++;
                 else real[used] = all[k], place[used++] = (u32)k;
             }
         }
@@ -1789,11 +2625,62 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
             r[1] = (u64)(s64)index;
             return;
         }
-        // The module's handles never signal: the wait goes on for the
-        // kernel's alone (with none, until its time is up).
+        if (used == 0) {
+            /* Never deadlock forever when waiting solely on stood-in handles with infinite timeout */
+            if (r[3] == ~0ull) {
+                svcSleepThread(16000000ull);
+                r[0] = 0;
+                r[1] = 0;
+            } else {
+                if (r[3] > 0) svcSleepThread(r[3]);
+                r[0] = 0xEA01u;  // KernelError_TimedOut
+                r[1] = (u64)(s64)-1;
+            }
+            return;
+        }
         const u32 rc = svcWaitSynchronization(&index, (const Handle*)real, (s32)used, r[3]);
         r[0] = rc;
         r[1] = !rc && index >= 0 && (u32)index < used ? place[index] : (u64)(s64)index;
+        return;
+    }
+    case 0x08: {  // svcCreateThread(out:x1 handle, in: x1 entry, x2 arg, x3 stack_top, w4 prio, w5 cpu_id)
+        Handle th = INVALID_HANDLE;
+        s32 prio = (s32)r[4];
+        s32 cpu = (s32)r[5];
+        u32 rc = svcCreateThread(&th, (ThreadFunc)(uintptr_t)r[1], (void*)(uintptr_t)r[2],
+                                 (void*)(uintptr_t)r[3], prio, cpu);
+        if (rc == 0xE001u || rc == 0xE201u) {
+            if (allowed_prio_mask) prio = clampBitToMask(prio, allowed_prio_mask);
+            if (cpu >= 0 && allowed_cpu_mask) cpu = clampBitToMask(cpu, allowed_cpu_mask);
+            rc = svcCreateThread(&th, (ThreadFunc)(uintptr_t)r[1], (void*)(uintptr_t)r[2],
+                                 (void*)(uintptr_t)r[3], prio, cpu);
+            if (standinDebug.debug_log) dbgLogSvcErr("CLAMP_TH", (u32)prio, (u32)cpu, rc);
+        }
+        r[0] = rc;
+        r[1] = th;
+        return;
+    }
+    case 0x0D: {  // svcSetThreadPriority(w0 handle, w1 prio)
+        s32 prio = (s32)r[1];
+        u32 rc = svcSetThreadPriority((Handle)r[0], prio);
+        if (rc == 0xE001u && allowed_prio_mask) {
+            prio = clampBitToMask(prio, allowed_prio_mask);
+            rc = svcSetThreadPriority((Handle)r[0], prio);
+        }
+        r[0] = rc;
+        return;
+    }
+    case 0x0F: {  // svcSetThreadCoreMask(w0 handle, w1 ideal_core, x2 affinity_mask)
+        s32 ideal = (s32)r[1];
+        u64 mask = r[2];
+        u32 rc = svcSetThreadCoreMask((Handle)r[0], ideal, mask);
+        if (rc == 0xE201u && allowed_cpu_mask) {
+            u64 clamped = mask & allowed_cpu_mask;
+            if (!clamped) clamped = allowed_cpu_mask;
+            if (ideal >= 0) ideal = clampBitToMask(ideal, clamped);
+            rc = svcSetThreadCoreMask((Handle)r[0], ideal, clamped);
+        }
+        r[0] = rc;
         return;
     }
     case 0x26:
@@ -1822,6 +2709,12 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
         }
         r[0] = rc;
         r[1] = ph;
+        return;
+    }
+    case 0x2C: {
+        const u32 rc = svcMapPhysicalMemory((void*)(uintptr_t)r[0], r[1]);
+        if (rc && standinDebug.debug_log) dbgLogSvcErr("MAP_ERR", (u32)(r[0] >> 20), (u32)(r[1] >> 20), rc);
+        r[0] = rc;
         return;
     }
     case 0xFF:
@@ -1871,44 +2764,91 @@ static u64 diag_site, diag_tramp;
 /// 1 when the SDK's calls were patched (both writes done); 0 when the game is left as it is.
 static int install(void) {
     inst_stage = 1;
-    // The SDK's code: the region that holds its SM client.
+    // The SDK's code: the region that holds its SM client (supports both Perm_Rx and XOM Perm_X).
     MemoryInfo info = {0};
     u32 page = 0;
     if (!nnSmGetServiceHandle ||
         R_FAILED(svcQueryMemory(&info, &page, (u64)(uintptr_t)nnSmGetServiceHandle)) ||
-        info.perm != Perm_Rx || !info.size)
+        !(info.perm & Perm_X) || !info.size)
         return 0;
     inst_stage = 2;
-    static const u32 numbers[] = {0x21, 0x22, 0x16, 0x12, 0x17, 0x18, 0x26, 0x07, 0x01, 0x1F, 0xFF};
+    static const u32 numbers[] = {0x21, 0x22, 0x16, 0x12, 0x17, 0x18, 0x08, 0x0D, 0x0F,
+                                  0x26, 0x07, 0x01, 0x1F, 0x2C, 0xFF};
     void (*const entries[])(void) = {standinEntry21, standinEntry22, standinEntry16,
                                      standinEntry12, standinEntry17, standinEntry18,
+                                     standinEntry08, standinEntry0D, standinEntry0F,
                                      standinEntry26, standinEntry07, standinEntry01,
-                                     standinEntry1F, standinEntryBrk};
-    const u32 ncount = standinDebug.debug_log ? 10u : 6u;
-    const u32* code = (const u32*)(uintptr_t)info.addr;
+                                     standinEntry1F, standinEntry2C, standinEntryBrk};
+    const u32 ncount = standinDebug.debug_log ? 14u : 9u;
     const u64 words = info.size / 4;
     u32 found = 0;
     u32 brk_seen = 0;
-    for (u64 k = 0; k < words; k++) {
-        const u32 word = code[k];
-        if (standinDebug.debug_log && word == 0xD4200000u && brk_seen < 4) {
-            if (found == MAX_SITES) { inst_found = found; return 0; }
+
+    Service ro = {0};
+    inst_rc_ro = openRo(&ro);
+    if (R_FAILED(inst_rc_ro)) return 0;
+    inst_rc_attach = kaihenAttachProcess(&ro);
+    if (R_FAILED(inst_rc_attach)) {
+        serviceClose(&ro);
+        return 0;
+    }
+
+    if (info.perm & Perm_R) {
+        const u32* code = (const u32*)(uintptr_t)info.addr;
+        for (u64 k = 0; k < words; k++) {
+            const u32 word = code[k];
+            if (standinDebug.debug_log && word == 0xD4200000u && brk_seen < 4) {
+                if (found == MAX_SITES) { inst_found = found; serviceClose(&ro); return 0; }
+                work.sites[found] = info.addr + k * 4;
+                work.numbers[found++] = 14u;
+                brk_seen++;
+                continue;
+            }
+            if ((word & 0xFFE0001Fu) != 0xD4000001u) continue;
+            const u32 n = (word >> 5) & 0xFFFF;
+            u32 which = 0;
+            while (which < ncount && numbers[which] != n) which++;
+            if (which == ncount) continue;
+            if (found == MAX_SITES) { inst_found = found; serviceClose(&ro); return 0; }
             work.sites[found] = info.addr + k * 4;
-            work.numbers[found++] = 10u;
-            brk_seen++;
-            continue;
+            work.numbers[found++] = which;
         }
-        if ((word & 0xFFE0001Fu) != 0xD4000001u) continue;
-        const u32 n = (word >> 5) & 0xFFFF;
-        u32 which = 0;
-        while (which < ncount && numbers[which] != n) which++;
-        if (which == ncount) continue;
-        if (found == MAX_SITES) { inst_found = found; return 0; }  // more than expected
-        work.sites[found] = info.addr + k * 4;
-        work.numbers[found++] = which;
+    } else {
+        /* XOM (Perm_X without Perm_R): read code pages safely via ro:dmnt and close handles immediately */
+        Service hen = {0}, dmnt = {0};
+        Handle proc_h = INVALID_HANDLE;
+        static u32 xom_page[1024];
+        if (R_SUCCEEDED(kaihenOpenHomebrewSession(&ro, &hen))) {
+            if (R_SUCCEEDED(henGetProcessHandle(&hen, &proc_h)) && proc_h != INVALID_HANDLE) {
+                if (R_SUCCEEDED(kaihenOpenProcessMemoryService(&dmnt))) {
+                    for (u64 off = 0; off < info.size; off += sizeof xom_page) {
+                        u64 chunk = info.size - off;
+                        if (chunk > sizeof xom_page) chunk = sizeof xom_page;
+                        if (R_FAILED(kaihenReadApplicationMemory(&dmnt, proc_h, info.addr + off, xom_page, (size_t)chunk)))
+                            break;
+                        u64 cw = chunk / 4;
+                        for (u64 k = 0; k < cw; k++) {
+                            const u32 word = xom_page[k];
+                            if ((word & 0xFFE0001Fu) != 0xD4000001u) continue;
+                            const u32 n = (word >> 5) & 0xFFFF;
+                            u32 which = 0;
+                            while (which < ncount && numbers[which] != n) which++;
+                            if (which == ncount) continue;
+                            if (found == MAX_SITES) { inst_found = found; break; }
+                            work.sites[found] = info.addr + off + k * 4;
+                            work.numbers[found++] = which;
+                        }
+                        if (found == MAX_SITES) break;
+                    }
+                    serviceClose(&dmnt);
+                }
+                svcCloseHandle(proc_h);
+            }
+            serviceClose(&hen);
+        }
     }
     inst_found = found;
-    if (!found) return 0;
+    if (!found) { serviceClose(&ro); return 0; }
 
     inst_stage = 3;
     const u64 tramp = (u64)(uintptr_t)standinTrampolines;
@@ -1916,64 +2856,55 @@ static int install(void) {
         const u64 t = tramp + 16 * k;
         const u64 entry = (u64)(uintptr_t)entries[work.numbers[k]];
         if (!branchFits(work.sites[k], t) || !branchFits(t + 12, work.sites[k] + 4) ||
-            !branchFits(t + 4, entry))
+            !branchFits(t + 4, entry)) {
+            serviceClose(&ro);
             return 0;
+        }
     }
 
-    inst_stage = 4;
-    Service ro;
-#ifdef STANDIN_DIAG
-    diag_found = found, diag_site = work.sites[0], diag_tramp = tramp;
-    diag_rc_ro = inst_rc_ro = openRo(&ro);
-    if (R_FAILED(diag_rc_ro)) return 0;
-    inst_stage = 5;
-    diag_rc_attach = inst_rc_attach = kaihenAttachProcess(&ro);
-    if (R_FAILED(diag_rc_attach)) {
-        serviceClose(&ro);
-        return 0;
-    }
-#else
-    inst_rc_ro = openRo(&ro);
-    if (R_FAILED(inst_rc_ro)) return 0;
-    inst_stage = 5;
-    inst_rc_attach = kaihenAttachProcess(&ro);
-    if (R_FAILED(inst_rc_attach)) {
-        serviceClose(&ro);
-        return 0;
-    }
-#endif
     inst_stage = 6;
-    // The trampolines first, in one range: brk until now.
-    u32* tp = work.tramp_payload;
-    for (u32 k = 0; k < 4 * found; k++) *tp++ = 0xD4200000u;
-    for (u32 k = 0; k < found; k++) {
-        const u64 t = tramp + 16 * k;
-        *tp++ = 0xA9BF7BFDu;  // stp x29, x30, [sp, #-16]!
-        *tp++ = branch(t + 4, (u64)(uintptr_t)entries[work.numbers[k]], 1);
-        *tp++ = 0xA8C17BFDu;  // ldp x29, x30, [sp], #16
-        *tp++ = branch(t + 12, work.sites[k] + 4, 0);
+    /* Write trampolines in chunks <= KAIHEN_CODE_WRITE_MAX_RANGE_SIZE (0x1000 B = 256 trampolines) */
+    Result rc = 0;
+    for (u32 base = 0; base < found && R_SUCCEEDED(rc); base += 256u) {
+        u32 cnt = found - base;
+        if (cnt > 256u) cnt = 256u;
+        u32* tp = work.tramp_payload;
+        for (u32 k = 0; k < 4 * cnt; k++) *tp++ = 0xD4200000u;
+        for (u32 k = 0; k < cnt; k++) {
+            const u32 idx = base + k;
+            const u64 t = tramp + 16 * idx;
+            *tp++ = 0xA9BF7BFDu;  // stp x29, x30, [sp, #-16]!
+            *tp++ = branch(t + 4, (u64)(uintptr_t)entries[work.numbers[idx]], 1);
+            *tp++ = 0xA8C17BFDu;  // ldp x29, x30, [sp], #16
+            *tp++ = branch(t + 12, work.sites[idx] + 4, 0);
+        }
+        KaihenCodeWrite tw = {tramp + 16 * base, 16 * cnt, KaihenCodeWriteFlag_CheckExpected};
+        rc = kaihenWriteCode(&ro, &tw, 1, work.tramp_payload, 2 * 16 * cnt, 0);
     }
-    work.writes[0] = (KaihenCodeWrite){tramp, 16 * found, KaihenCodeWriteFlag_CheckExpected};
-    Result rc = kaihenWriteCode(&ro, work.writes, 1, work.tramp_payload, 2 * 16 * found, 0);
     inst_rc_tramp = rc;
 #ifdef STANDIN_DIAG
-    diag_rc_tramp = rc;
-    if (STANDIN_DIAG == 5) {  // (the trampolines alone: the SDK's code isn't written)
+    diag_found = found, diag_site = work.sites[0], diag_tramp = tramp;
+    diag_rc_ro = inst_rc_ro, diag_rc_attach = inst_rc_attach, diag_rc_tramp = rc;
+    if (STANDIN_DIAG == 5) {
         serviceClose(&ro);
         return 0;
     }
 #endif
     if (R_SUCCEEDED(rc)) {
         inst_stage = 7;
-        // Then each call: its own instruction expected, a branch to its
-        // trampoline written.
-        for (u32 k = 0; k < found; k++) {
-            work.writes[k] = (KaihenCodeWrite){work.sites[k], 4, KaihenCodeWriteFlag_CheckExpected};
-            const u32 num = numbers[work.numbers[k]];
-            work.site_payload[2 * k] = (num == 0xFFu) ? 0xD4200000u : svcWord(num);
-            work.site_payload[2 * k + 1] = branch(work.sites[k], tramp + 16 * k, 0);
+        /* Chunk site writes <= KAIHEN_CODE_WRITE_MAX_RANGES (64) per kaihenWriteCode call! */
+        for (u32 base = 0; base < found && R_SUCCEEDED(rc); base += KAIHEN_CODE_WRITE_MAX_RANGES) {
+            u32 cnt = found - base;
+            if (cnt > KAIHEN_CODE_WRITE_MAX_RANGES) cnt = KAIHEN_CODE_WRITE_MAX_RANGES;
+            for (u32 k = 0; k < cnt; k++) {
+                const u32 idx = base + k;
+                work.writes[k] = (KaihenCodeWrite){work.sites[idx], 4, KaihenCodeWriteFlag_CheckExpected};
+                const u32 num = numbers[work.numbers[idx]];
+                work.site_payload[2 * k] = (num == 0xFFu) ? 0xD4200000u : svcWord(num);
+                work.site_payload[2 * k + 1] = branch(work.sites[idx], tramp + 16 * idx, 0);
+            }
+            rc = kaihenWriteCode(&ro, work.writes, cnt, work.site_payload, 8 * cnt, 0);
         }
-        rc = kaihenWriteCode(&ro, work.writes, found, work.site_payload, 8 * found, 0);
         inst_rc_sites = rc;
 #ifdef STANDIN_DIAG
         diag_rc_sites = rc;
@@ -1984,12 +2915,14 @@ static int install(void) {
     return R_SUCCEEDED(rc);
 }
 
-/// The SD card opened for saves, AOC/S2E images, and/or debug logging through RO and HEN.
+/// Opens HEN resources at init: borrowed hen_sm (Tier 2 offline service escalation)
+/// and SD card filesystem (Direct Saves, AOC/S2E images, and/or debug logging).
 static void savesOpen(int force_sd) {
     const int want_saves = standinSaves.dir[0] != 0;
     const int want_aoc = standinAoc.active && (standinAoc.count > 0 || standinAoc.p0_romfs[0] != 0);
     const int want_dbg = (standinDebug.debug_log != 0) || force_sd;
-    if (!want_saves && !want_aoc && !want_dbg) return;
+    const int want_sm = (standinHost.flags & HST_FLAG_HEN_SM) != 0;
+    if (!want_saves && !want_aoc && !want_dbg && !want_sm) return;
     if (want_saves) save_state = 2;
     Service ro = {0}, hen = {0}, root = {0}, sd = {0};
     if (R_FAILED(openRo(&ro))) return;
@@ -2000,6 +2933,16 @@ static void savesOpen(int force_sd) {
     Result rc = kaihenOpenHomebrewSession(&ro, &hen);
     serviceClose(&ro);
     if (R_FAILED(rc)) return;
+    if (want_sm) {
+        Handle sm_h = INVALID_HANDLE;
+        if (R_SUCCEEDED(henGetServiceManager(&hen, &sm_h)) && sm_h != INVALID_HANDLE) {
+            hen_sm_handle = sm_h;
+        }
+    }
+    if (!want_saves && !want_aoc && !want_dbg) {
+        serviceClose(&hen);
+        return;
+    }
     Handle root_handle = INVALID_HANDLE;
     rc = henGetFilesystemRoot(&hen, &root_handle);
     serviceClose(&hen);
@@ -2030,7 +2973,7 @@ static void savesOpen(int force_sd) {
 __attribute__((noinline)) static void dbgLogInitSummary(int patched) {
     dbgInitFile();
     if (!dbg_ready) return;
-    char buf[160];
+    char buf[200];
     u32 p = 0;
     p = dbgPutStr(buf, p, sizeof buf, patched ? "INIT OK stage=" : "FATAL install_fail stage=");
     p = dbgPutDec(buf, p, sizeof buf, inst_stage);
@@ -2048,6 +2991,42 @@ __attribute__((noinline)) static void dbgLogInitSummary(int patched) {
     p = dbgPutDec(buf, p, sizeof buf, (u32)save_state);
     p = dbgPutStr(buf, p, sizeof buf, " aoc=");
     p = dbgPutDec(buf, p, sizeof buf, standinAoc.active ? standinAoc.count : 0);
+    p = dbgPutStr(buf, p, sizeof buf, " hsm=");
+    p = dbgPutDec(buf, p, sizeof buf, hen_sm_handle != INVALID_HANDLE ? 1u : 0u);
+    p = dbgPutStr(buf, p, sizeof buf, " hst=");
+    p = dbgPutHex(buf, p, sizeof buf, standinHost.active ? standinHost.flags : 0u);
+    p = dbgPutStr(buf, p, sizeof buf, " rtld=");
+    p = dbgPutDec(buf, p, sizeof buf, sdk_symtab ? 1u : 0u);
+    if (p + 1 < sizeof buf) buf[p++] = '\n';
+    dbgAppendRaw(buf, p);
+
+    /* Snapshot live Host kernel memory/resource limits via svcGetInfo */
+    u64 tot = 0, used = 0, nonsys = 0, sys = 0, alias_sz = 0, heap_sz = 0;
+    svcGetInfo(&tot, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&nonsys, InfoType_TotalNonSystemMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&sys, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&alias_sz, InfoType_AliasRegionSize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&heap_sz, InfoType_HeapRegionSize, CUR_PROCESS_HANDLE, 0);
+    p = 0;
+    p = dbgPutStr(buf, p, sizeof buf, "MEM tot=");
+    p = dbgPutDec(buf, p, sizeof buf, (u32)(tot >> 20));
+    p = dbgPutStr(buf, p, sizeof buf, "MB used=");
+    p = dbgPutDec(buf, p, sizeof buf, (u32)(used >> 20));
+    p = dbgPutStr(buf, p, sizeof buf, "MB nonsys=");
+    p = dbgPutDec(buf, p, sizeof buf, (u32)(nonsys >> 20));
+    p = dbgPutStr(buf, p, sizeof buf, "MB sys=");
+    p = dbgPutDec(buf, p, sizeof buf, (u32)(sys >> 20));
+    p = dbgPutStr(buf, p, sizeof buf, "MB alias=");
+    p = dbgPutDec(buf, p, sizeof buf, (u32)(alias_sz >> 30));
+    p = dbgPutStr(buf, p, sizeof buf, "GB heap=");
+    p = dbgPutDec(buf, p, sizeof buf, (u32)(heap_sz >> 30));
+    p = dbgPutStr(buf, p, sizeof buf, "GB cpu=");
+    p = dbgPutHex(buf, p, sizeof buf, (u32)allowed_cpu_mask);
+    p = dbgPutStr(buf, p, sizeof buf, " prio=");
+    p = dbgPutHex(buf, p, sizeof buf, (u32)(allowed_prio_mask >> 32));
+    p = dbgPutStr(buf, p, sizeof buf, ":");
+    p = dbgPutHex(buf, p, sizeof buf, (u32)allowed_prio_mask);
     if (p + 1 < sizeof buf) buf[p++] = '\n';
     dbgAppendRaw(buf, p);
 }
@@ -2296,7 +3275,11 @@ __attribute__((visibility("hidden"))) void standinInit(void) {
 #endif
     return;
 #endif
+    svcGetInfo(&allowed_cpu_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&allowed_prio_mask, InfoType_PriorityMask, CUR_PROCESS_HANDLE, 0);
+    sdkInitLookupOnce();
     const int patched = install();
+    standin_no_ro = !patched;
     const int fatal_save = (standinSaves.dir[0] && !patched);
     savesOpen(fatal_save);
     if (standinDebug.debug_log || fatal_save) {

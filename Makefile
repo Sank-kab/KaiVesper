@@ -17,7 +17,7 @@ CFLAGS  := $(ARCH) -std=gnu11 -O2 -Wall -Wextra -Wno-unused-function -Wno-format
 LDFLAGS := $(ARCH) -specs=$(DEVKITPRO)/libounce/switch.specs -Wl,--gc-sections
 LIBS    := -L$(DEVKITPRO)/portlibs/switch2/lib -L$(DEVKITPRO)/libounce/lib -lkaihen -lnx
 
-SRCS    := source/main.c source/gui.c source/sd_scanner.c source/pchtxt.c source/kaihen_lfs.c source/profile_manager.c source/save_manager.c source/romfs_builder.c source/raw_inflate.c source/tiny_jpeg.c source/console_titles.c source/kaihen_ro.c source/fs_discover.c source/fs_installer.c
+SRCS    := source/main.c source/gui.c source/sd_scanner.c source/pchtxt.c source/kaihen_lfs.c source/profile_manager.c source/save_manager.c source/romfs_builder.c source/raw_inflate.c source/tiny_jpeg.c source/console_titles.c source/host_audit.c source/kaihen_ro.c source/fs_discover.c source/fs_installer.c
 OBJS    := $(patsubst source/%.c,$(BUILD)/%.o,$(SRCS))
 DEPS    := $(OBJS:.o=.d)
 
@@ -38,7 +38,7 @@ $(BUILD)/$(TARGET).elf: $(OBJS)
 	$(PREFIX)gcc $(LDFLAGS) $^ $(LIBS) -o $@
 
 $(BUILD)/$(TARGET).nacp: Makefile | $(BUILD)
-	$(DEVKITPRO)/tools/bin/nacptool --create "KaiVesper" "sank-kab" "0.6.1-beta" $@
+	$(DEVKITPRO)/tools/bin/nacptool --create "KaiVesper" "sank-kab" "0.7.0-beta" $@
 
 $(TARGET).nro: $(BUILD)/$(TARGET).elf $(BUILD)/$(TARGET).nacp icon.jpg
 	$(DEVKITPRO)/tools/bin/elf2nro $< $@ --nacp=$(BUILD)/$(TARGET).nacp --icon=icon.jpg

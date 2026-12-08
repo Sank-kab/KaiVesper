@@ -350,6 +350,12 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
     if (logf) fprintf(logf, "=== KaiVesper Console Title Scan ===\n");
 
     bool set_ok = R_SUCCEEDED(setInitialize());
+    if (set_ok) {
+        u64 sys_lang_code = 0;
+        if (R_SUCCEEDED(setGetSystemLanguage(&sys_lang_code))) {
+            out->system_lang_code = sys_lang_code;
+        }
+    }
     NsApplicationRecord records[32];
     s32 offset = 0;
 
@@ -565,6 +571,10 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
             t->cache_mb = (uint32_t)((ctrl->nacp.cache_storage_size + (1024ULL * 1024ULL - 1)) / (1024ULL * 1024ULL));
             t->bcat_mb  = (uint32_t)((ctrl->nacp.bcat_delivery_cache_storage_size + (1024ULL * 1024ULL - 1)) / (1024ULL * 1024ULL));
             t->temp_mb  = (uint32_t)((ctrl->nacp.temporary_storage_size + (1024ULL * 1024ULL - 1)) / (1024ULL * 1024ULL));
+            t->device_save_mb = (uint32_t)((ctrl->nacp.device_save_data_size + (1024ULL * 1024ULL - 1)) / (1024ULL * 1024ULL));
+            t->startup_user_account = ctrl->nacp.startup_user_account;
+            t->video_capture = ctrl->nacp.video_capture;
+            t->supported_lang_flag = ctrl->nacp.supported_language_flag;
             t->has_local_comm = (ctrl->nacp.local_communication_id[0] != 0);
 
             if (t->logo_handling == 0 && t->save_mb >= 16) t->host_grade = 2;
@@ -737,8 +747,13 @@ VesperCompatResult vesper_eval_host_compat(const VesperProfile* p, const VesperC
         return res;
     }
     if (!is_switch1 && !p->is_s2e_game && host->is_s2e) {
+        if (standin_on && sd_saves_on) {
+            res.level = 1;
+            snprintf(res.reason, sizeof(res.reason), "S2E Host (AOC isolated by Stand-in)");
+            return res;
+        }
         res.level = 0;
-        snprintf(res.reason, sizeof(res.reason), "Needs native SW2 Host (not S2E)");
+        snprintf(res.reason, sizeof(res.reason), "Needs native SW2 Host (or Stand-in)");
         return res;
     }
     if (!sd_saves_on && p->req_save_mb > 0 && host->save_mb == 0 && host->logo_handling >= 0) {
@@ -753,9 +768,19 @@ VesperCompatResult vesper_eval_host_compat(const VesperProfile* p, const VesperC
     }
 
     /* Amber checks (warnings / actionable notes) */
-    if (host->logo_handling == 1 && p->enabled_patch_count == 0 && p->has_exefs_dir) {
+    if (!standin_on && host->logo_handling == 1 && p->enabled_patch_count == 0 && p->has_exefs_dir) {
         res.level = 1;
-        snprintf(res.reason, sizeof(res.reason), "Manual Logo: run Prep patch");
+        snprintf(res.reason, sizeof(res.reason), "Manual Logo: enable Stand-in or Prep");
+        return res;
+    }
+    if (!standin_on && host->startup_user_account == 0 && host->logo_handling >= 0 && p->req_save_mb > 0) {
+        res.level = 1;
+        snprintf(res.reason, sizeof(res.reason), "No User Selector: enable Stand-in");
+        return res;
+    }
+    if (host->startup_user_account == 2 && host->logo_handling >= 0) {
+        res.level = 1;
+        snprintf(res.reason, sizeof(res.reason), "Host requires NSO/Online Auth");
         return res;
     }
     if (!is_switch1 && p->has_exefs_dir && !p->has_meta_bin) {

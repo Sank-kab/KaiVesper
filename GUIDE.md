@@ -1,4 +1,4 @@
-# KaiVesper & KaiVesper-Prep — Complete Beginner's Guide (`v0.6.0-beta`)
+# KaiVesper & KaiVesper-Prep — Complete Beginner's Guide (`v0.7.0-beta`)
 
 Welcome! This step-by-step tutorial walks you through setting up **KaiVesper** (Switch 2 app) and **KaiVesper-Prep** (Windows companion app) from scratch, even if it is your very first time using Switch 2 homebrew.
 
@@ -17,7 +17,7 @@ Welcome! This step-by-step tutorial walks you through setting up **KaiVesper** (
 6. [Step 4 — Pick Your Hosts on Switch 2 (First Time Only)](#step-4--pick-your-hosts-on-switch-2-first-time-only)
 7. [Step 5 — Launch & Hot-Swap Games (Zero Reboots!)](#step-5--launch--hot-swap-games-zero-reboots)
 8. [Step 6 — Saves, Mods/IPS, Icons & USB MTP Tips](#step-6--saves-modsips-icons--usb-mtp-tips)
-9. [Upgrading from Older Versions (`v0.5.x` / `v0.4.x` / `v0.3.x`)](#upgrading-from-older-versions-v05x--v04x--v03x)
+9. [Upgrading from Older Versions (`v0.6.x` / `v0.5.x` / `v0.4.x` / `v0.3.x`)](#upgrading-from-older-versions-v06x--v05x--v04x--v03x)
 10. [Troubleshooting & FAQ](#troubleshooting--faq)
 
 ---
@@ -49,13 +49,13 @@ Instead of modifying installed console titles, **kaiHEN LayeredFS** temporarily 
 
 - **What is a Host?** Think of a Host as an empty shell you open from the Home Menu. When KaiVesper activates a profile, opening that Host launches your chosen profile instead.
 - **Why are there 3 Host types (`SW1`, `SW2`, `S2E`)?** Switch 1 titles (`SW1`), native Switch 2 titles (`SW2`), and Switch 2 Editions (`S2E`) use different system execution policies. KaiVesper lets you pick **one Host per type** once, then automatically routes every profile to the right Host!
-- **Are my Host's real saves safe?** **Yes!** With **SD Direct Saves** enabled (ON by default in `v0.6.0-beta`), your profiles save straight to `SD:/vesper/sd_saves/<game>/<uid>/` on your microSD card — your Host's real NAND save data is never touched.
+- **Are my Host's real saves safe?** **Yes!** With **SD Direct Saves** enabled (ON by default), your profiles save straight to `SD:/vesper/sd_saves/<game>/<uid>/` on your microSD card — your Host's real NAND save data is never touched.
 
 ---
 
 ## Step 1 — Download & Open KaiVesper-Prep on Windows
 
-1. Go to **[KaiVesper-Prep Releases](https://github.com/Sank-kab/KaiVesper-Prep/releases)** and download **`KaiVesper-Prep-v0.6.0-beta-win.zip`**.
+1. Go to **[KaiVesper-Prep Releases](https://github.com/Sank-kab/KaiVesper-Prep/releases)** and download **`KaiVesper-Prep-v0.7.0-beta-win.zip`**.
 2. Extract the ZIP to a clean folder on your PC (for example `C:\KaiVesper-Prep\`).
 3. Double-click **`Launch KaiVesper Prep.vbs`** (if Windows shows a SmartScreen prompt, click *More info → Run anyway*; alternatively double-click `launch.bat`).
 4. The KaiVesper-Prep window will open automatically. Look at the status pills in the top bar:
@@ -214,13 +214,13 @@ Safely eject the microSD card and put it back into your Switch 2.
 
 ---
 
-## Upgrading from Older Versions (`v0.5.x` / `v0.4.x` / `v0.3.x`)
+## Upgrading from Older Versions (`v0.6.x` / `v0.5.x` / `v0.4.x` / `v0.3.x`)
 
 1. **(Optional) Back up saves:** click **`Backup Saves`** in KaiVesper-Prep.
-2. **Update both apps:** download **`KaiVesper-Prep v0.6.0-beta`** and update **`kaivesper.nro`** (`SD:/switch/kaivesper.nro` or 1-click **`Update kaivesper.nro`**).
-3. **Rebuild patched `kaiHEN 20261201.1`:** click **`Patch & Build kaiHEN 20261201.1`** in Tab 3 (and **`Install kaiHEN to SD`** if using Civ VII), then **reboot your Switch 2 once**.
-4. **Re-patch existing SD games:** select your MicroSD (or USB MTP) and click **`Patch Existing SD Games`** (takes seconds — never touches `romfs.bin`).
-5. **Check your 3 Host slots:** open KaiVesper → **Hosts** (`[R]`) and confirm your `SW1`, native `SW2`, and `S2E` Hosts.
+2. **Update both apps:** download **`KaiVesper-Prep v0.7.0-beta`** and update **`kaivesper.nro`** (`SD:/switch/kaivesper.nro` or 1-click **`Update kaivesper.nro`**).
+3. **Rebuild patched `kaiHEN 20261201.1` *(recommended even coming from `v0.6.x`!)*:** click **`Patch & Build kaiHEN 20261201.1`** in Tab 3 (and **`Install kaiHEN to SD`** if using Civ VII), then **reboot your Switch 2 once** so the new bidirectional `RemoteMemorySize` / `SystemResourceSize` & XOM/ShadowStack merge loads cleanly.
+4. **Re-patch existing SD games & re-activate active titles:** select your MicroSD (or USB MTP) and click **`Patch Existing SD Games`** (takes seconds — never touches `romfs.bin`). Then in **KaiVesper** on Switch 2, re-select your active game so the new `v0.7.0-beta` Stand-in module is injected.
+5. **Check your 3 Host slots:** open KaiVesper → **Hosts** (`[R]`) and confirm your `SW1`, native `SW2`, and `S2E` Hosts *(avoid `Host requires NSO/Online Auth` titles; `Manual Logo`, `StartupUserAccount=0`, `VideoCapture=0`, and mismatched memory budgets are now handled automatically!)*.
 6. **Launch:** your old saves in `/vesper/saves/` automatically migrate to `/vesper/sd_saves/` on first launch!
 
 ---
@@ -229,11 +229,11 @@ Safely eject the microSD card and put it back into your Switch 2.
 
 - **"The software was closed because an error occurred" right on launch:**
   1. Check you matched the right Host class: **native SW2 games need a native `SW2` Host**, **Switch 2 Editions need an `S2E` Host**, and **SW1 games need an `SW1` Host**.
-  2. Run **`Patch Existing SD Games`** in KaiVesper-Prep `v0.6.0-beta` (adds `MountCacheStorage`, `ProfanityFilter` bypass, and dynamic NRO `FinishStartupLogo` patches).
-  3. Make sure you are running our **patched `kaiHEN 20261201.1`** (check **Saves & System** in KaiVesper — it should say **`Patched (MetaMerge + DirectRomfs)`**).
-  4. Try switching to a full-sized retail **`Best Host`** in the **Hosts** tab (avoid small demos or always-online titles).
+  2. Run **`Patch Existing SD Games`** in KaiVesper-Prep `v0.7.0-beta` (scans `main` + `subsdk0..9`, fixes Switch 2 `paciasp` BTI stubs, and refreshes `meta.bin` / `vesper.info`).
+  3. Make sure you are running our **patched `kaiHEN 20261201.1`** rebuilt with KaiVesper-Prep `v0.7.0-beta` (check **Saves & System** in KaiVesper — it should say **`Patched (MetaMerge + DirectRomfs)`**).
+  4. Try switching to a full-sized offline retail **`Best Host`** in the **Hosts** tab (avoid NSO online-auth apps; titles requiring special hardware/CUDA/TensorRT kernel capabilities may still require a Host whose signed `KAC` grants them).
 - **Nintendo / Switch boot logo stays stuck over the game:**
-  - Run **`Patch Existing SD Games`** in KaiVesper-Prep `v0.6.0-beta`, or pick a Host marked **`Auto Logo`** in the **Hosts** tab.
+  - Make sure **Service Stand-in** is **`ON`** in **Saves & System** (`v0.7.0-beta` automatically invokes `FinishStartupLogo` on `Manual Logo` Hosts), or run **`Patch Existing SD Games`** in KaiVesper-Prep `v0.7.0-beta`.
 - **"Old stock kaiHEN detected" or "Stock LFS (Limited)":**
   - Rebuild patched `kaiHEN 20261201.1` in KaiVesper-Prep Tab 3, install/launch it, and reboot your Switch 2 once before launching it.
 - **Game has no cover icon (only 2 letters):**
@@ -241,4 +241,4 @@ Safely eject the microSD card and put it back into your Switch 2.
 - **SmileBASIC `Launch kaiHEN` won't connect from Switch 2:**
   - Confirm Switch 2 and PC are on the same Wi-Fi/LAN, pick your real `192.168.x.x` IP in KaiVesper-Prep, allow Node.js through Windows Firewall on Private networks, and if using WSL2 add `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig` (then run `wsl --shutdown`).
 - **Where are diagnostic logs saved?**
-  - MicroSD root: `vesper-install.log`, `vesper-hosts.log`, `vesper-save.log`, and `SD:/kaihen/layeredfs/status.txt` (plus `SD:/vesper/standin.log` when **`Service Stand-in`** is set to **`ON + Log`** in **Saves & System**).
+  - MicroSD root: `vesper-install.log`, `vesper-hosts.log`, `vesper-save.log`, and `SD:/kaihen/layeredfs/status.txt` (plus `SD:/vesper/standin.log` and `SD:/vesper/host_npdm_audit.txt` when **`Service Stand-in`** is set to **`ON + Log`** in **Saves & System**).

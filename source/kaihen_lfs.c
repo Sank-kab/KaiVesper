@@ -48,6 +48,27 @@ typedef struct {
     char log_path[128];
 } StandinDebugBlob;
 
+#define STANDIN_HST_FLAG_HAS_UID     (1u << 0)
+#define STANDIN_HST_FLAG_AUTO_LOGO   (1u << 1)
+#define STANDIN_HST_FLAG_SPOOF_LANG  (1u << 2)
+#define STANDIN_HST_FLAG_NO_VIDCAP   (1u << 3)
+#define STANDIN_HST_FLAG_VIRT_NACP   (1u << 4)
+#define STANDIN_HST_FLAG_HEN_SM      (1u << 5)
+
+typedef struct {
+    char magic[16];     /* "NX2STANDIN-HST1" */
+    uint32_t active;
+    uint32_t flags;
+    uint64_t host_tid;
+    uint64_t target_tid;
+    uint64_t uid_lo;
+    uint64_t uid_hi;
+    uint64_t desired_lang_code;
+    uint32_t virtual_save_mb;
+    uint32_t virtual_cache_mb;
+} StandinHostBlob;
+_Static_assert(sizeof(StandinHostBlob) == 72, "StandinHostBlob layout mismatch");
+
 static bool path_exists(const char* p) {
     struct stat st;
     return stat(p, &st) == 0;
@@ -364,10 +385,35 @@ static bool inject_standin_module(const char* fid, uint64_t host_tid,
                 }
                 closedir(d);
             }
-            if (blob.count > 0 || blob.p0_romfs[0] != '\0') {
-                blob.active = 1;
-                memcpy(aoc_p, &blob, sizeof(blob));
-            }
+            /* ALWAYS activate AOC virtualization when enabled (even with count==0) so
+             * the Host title's own DLCs / Upgrade Packs never leak into the target game! */
+            blob.active = 1;
+            memcpy(aoc_p, &blob, sizeof(blob));
+        }
+    }
+
+    /* Patch NX2STANDIN-HST1 with Host/Target profile for weak-Host virtualization */
+    {
+        uint8_t* hst_p = find_blob_magic(buf, sz, "NX2STANDIN-HST1", 16);
+        if (hst_p && (size_t)(hst_p - buf) + sizeof(StandinHostBlob) <= sz) {
+            StandinHostBlob blob;
+            memcpy(&blob, hst_p, sizeof(blob));
+            blob.active = 1u;
+            uint32_t flags = STANDIN_HST_FLAG_HEN_SM;
+            if (opts->has_uid && (opts->uid_lo != 0 || opts->uid_hi != 0)) flags |= STANDIN_HST_FLAG_HAS_UID;
+            if (opts->host_manual_logo) flags |= STANDIN_HST_FLAG_AUTO_LOGO;
+            if (opts->desired_lang_code != 0) flags |= STANDIN_HST_FLAG_SPOOF_LANG;
+            if (opts->host_no_vidcap) flags |= STANDIN_HST_FLAG_NO_VIDCAP;
+            if (opts->enable_sd_saves) flags |= STANDIN_HST_FLAG_VIRT_NACP;
+            blob.flags = flags;
+            blob.host_tid = opts->host_app_tid ? opts->host_app_tid : host_tid;
+            blob.target_tid = opts->target_tid;
+            blob.uid_lo = opts->uid_lo;
+            blob.uid_hi = opts->uid_hi;
+            blob.desired_lang_code = opts->desired_lang_code;
+            blob.virtual_save_mb = opts->virtual_save_mb ? opts->virtual_save_mb : 64u;
+            blob.virtual_cache_mb = opts->virtual_cache_mb ? opts->virtual_cache_mb : 64u;
+            memcpy(hst_p, &blob, sizeof(blob));
         }
     }
 

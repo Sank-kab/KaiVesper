@@ -12,6 +12,7 @@
 .hidden \name
 .type \name, %function
 \name:
+    bti c
     sub sp, sp, #0x2c0
     str x16, [sp, #0x230]
     str x17, [sp, #0x238]
@@ -25,10 +26,14 @@
     ENTRY standinEntry18, 0x18
     ENTRY standinEntry21, 0x21
     ENTRY standinEntry22, 0x22
+    ENTRY standinEntry08, 0x08
+    ENTRY standinEntry0D, 0x0D
+    ENTRY standinEntry0F, 0x0F
     ENTRY standinEntry26, 0x26
     ENTRY standinEntry07, 0x07
     ENTRY standinEntry01, 0x01
     ENTRY standinEntry1F, 0x1F
+    ENTRY standinEntry2C, 0x2C
     ENTRY standinEntryBrk, 0xFF
 
 // The entry made the frame, kept x16 and x17 in it (an SDK's inline system

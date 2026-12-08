@@ -34,6 +34,10 @@ typedef struct {
     uint32_t cache_mb;
     uint32_t bcat_mb;
     uint32_t temp_mb;
+    uint32_t device_save_mb;
+    uint8_t startup_user_account; /* 0=None (no user selector), 1=Required, 2=RequiredWithNetwork */
+    uint8_t video_capture;        /* 0=Disabled, 1=Manual, 2=Enable */
+    uint32_t supported_lang_flag;
     bool has_local_comm;
     int8_t host_grade;    /* 2=GREEN Great Host, 1=AMBER Good/Manual Logo, 0=RED Limited/No Save */
     uint32_t* icon_rgba;  /* heap-allocated VESPER_ICON_SZ^2 RGBA8888 from ctrl->icon, or NULL */
@@ -56,6 +60,8 @@ typedef struct {
     uint64_t selected_s2e_tid;
     char selected_s2e_str[17];
     char selected_s2e_name[96];
+
+    uint64_t system_lang_code;    /* Console system language code from setGetSystemLanguage() */
 } VesperConsoleCatalog;
 
 /* Scans installed Switch 1 & Switch 2 applications via ns:am and loads saved Host preferences. */

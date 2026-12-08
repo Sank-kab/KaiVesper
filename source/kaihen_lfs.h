@@ -24,12 +24,22 @@ bool vesper_kaihen_lfs_find_staged(const char* src_mount_dir, char* out_staged_d
 /* Checks if ANY game is currently staged by KaiVesper inside sdmc:/kaihen/contents/. */
 bool vesper_kaihen_lfs_has_any_active(char* out_name, size_t out_name_len);
 
-/* Stand-in runtime module options (Service Stand-in + SD Direct Saves + AOC/S2E) */
+/* Stand-in runtime module options (Service Stand-in + SD Direct Saves + AOC/S2E + Host Virtualization) */
 typedef struct {
-    bool enable_standin;    /* Inject embedded Stand-in subsdk into free subsdk0..9 slot */
-    bool enable_sd_saves;   /* Redirect Account/Device/Temp/Cache saves to sdmc:/vesper/sd_saves/<slug> */
-    bool enable_aoc;        /* Mount bundled aoc_*.romfs.bin / romfs_p0.bin via Stand-in */
-    bool enable_debug_log;  /* Enable runtime diagnostic logging to sdmc:/vesper/standin.log */
+    bool enable_standin;        /* Inject embedded Stand-in subsdk into free subsdk0..9 slot */
+    bool enable_sd_saves;       /* Redirect Account/Device/Temp/Cache/BCAT saves to sdmc:/vesper/sd_saves/<slug> */
+    bool enable_aoc;            /* Isolate Host DLCs + mount bundled aoc_*.romfs.bin / romfs_p0.bin via Stand-in */
+    bool enable_debug_log;      /* Enable runtime diagnostic logging to sdmc:/vesper/standin.log */
+    bool host_manual_logo;      /* Host NACP logo_handling == 1 -> auto NotifyRunning */
+    bool host_no_vidcap;        /* Host NACP video_capture == 0 -> stub GamePlayRecording */
+    bool has_uid;               /* Selected user AccountUid available for StartupUserAccount=0 fallback */
+    uint64_t host_app_tid;      /* Host Application ID (for prequel/cross-game save filtering) */
+    uint64_t target_tid;        /* Target Game Title ID from vesper.info (or 0) */
+    uint64_t uid_lo;            /* AccountUid.uid[0] */
+    uint64_t uid_hi;            /* AccountUid.uid[1] */
+    uint64_t desired_lang_code; /* Console system language code from setGetSystemLanguage() */
+    uint32_t virtual_save_mb;   /* Virtual save quota advertised via IApplicationFunctions */
+    uint32_t virtual_cache_mb;  /* Virtual cache quota advertised via IApplicationFunctions */
 } VesperStandinOpts;
 
 /* Persistent KaiVesper experimental options (sdmc:/vesper/options.cfg) */
