@@ -33,6 +33,7 @@ typedef struct {
     bool has_native_lfs;    /* true on kaiHEN 20261128+ with built-in LayeredFS */
     bool has_meta_merge;    /* true when KaiVesper MetaMerge patch is active in status.txt */
     bool has_direct_romfs;  /* true when KaiVesper DirectRomfs patch is active in status.txt */
+    bool lfs_has_any_active;/* cached result of vesper_kaihen_lfs_has_any_active() (avoids per-frame SD I/O) */
     VesperKaihenIni ini;    /* sdmc:/kaihen/config/kaihen.ini settings */
     VesperOptions opts;     /* sdmc:/vesper/options.cfg (Stand-in & SD Direct Saves) */
     size_t sys_sel;         /* Selected action row in Saves & System tab (0..7) */

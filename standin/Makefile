@@ -20,16 +20,11 @@ OUT := build
 PROBE :=
 endif
 ARCH := $(SWITCH2_CPU) -mbranch-protection=bti -mtp=soft -fPIC
-CFLAGS := $(ARCH) -std=gnu11 -O2 -Wall -Wextra -Werror -fvisibility=hidden \
-    -ffunction-sections -fno-stack-protector -ffreestanding -MMD -MP \
+CFLAGS := $(ARCH) -mgeneral-regs-only -std=gnu11 -O2 -Wall -Wextra -Werror -Wstack-usage=4096 \
+    -fvisibility=hidden -ffunction-sections -fno-stack-protector -ffreestanding -MMD -MP \
     -D__SWITCH__ -D__SWITCH2__ $(PROBE) -I$(DEVKITPRO)/portlibs/switch2/include -I$(LIBOUNCE)/include
 
-# (DIAG=7: without hooks.s, to tell its part of the file from the rest)
-ifneq ($(filter 7 8 9,$(DIAG)),)
-HOOKS :=
-else
 HOOKS := $(OUT)/hooks.o
-endif
 
 all: $(OUT)/subsdk
 
@@ -52,10 +47,10 @@ $(OUT)/standin.elf: $(OUT)/crt0.o $(HOOKS) $(OUT)/standin.o standin.ld
 # the module can write the game's service list into it (standinAllowed).
 $(OUT)/subsdk: $(OUT)/standin.elf
 	$(DEVKITPRO)/tools/bin/elf2nso $< $@.lz4
-	$(PYTHON) nso_plain.py $@.lz4 $@
+	$(PYTHON) -B nso_plain.py $@.lz4 $@
 
 clean:
-	rm -rf build build-sdprobe build-diag1 build-diag2 build-diag3 build-diag4 build-diag5 build-diag6 build-diag7 build-diag8 build-diag9
+	rm -rf build build-sdprobe build-diag1 build-diag2 build-diag3 build-diag4 build-diag5 build-diag6
 
 -include $(OUT)/*.d
 

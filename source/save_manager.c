@@ -39,10 +39,31 @@ static void format_uid_hex(AccountUid uid, char out[33]) {
              (unsigned long long)uid.uid[0], (unsigned long long)uid.uid[1]);
 }
 
+static void set_err(char* err_buf, size_t err_len, const char* fmt, ...) {
+    if (!err_buf || err_len == 0) return;
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(err_buf, err_len, fmt, a);
+    va_end(a);
+}
+
+static bool write_active_marker(const char* marker_path, const char* owner) {
+    FILE* mf = fopen(marker_path, "w");
+    if (!mf) return false;
+    bool ok = (fprintf(mf, "%s\n", owner) > 0) && (fflush(mf) == 0);
+    if (fclose(mf) != 0) ok = false;
+    return ok;
+}
+
 static void mkdir_p(const char* path) {
+    if (!path || !path[0]) return;
     char tmp[512];
-    snprintf(tmp, sizeof(tmp), "%s", path);
-    for (char* p = tmp + 1; *p; p++) {
+    int n = snprintf(tmp, sizeof(tmp), "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) return;
+    char* start = strstr(tmp, ":/");
+    char* p = start ? (start + 2) : (tmp + 1);
+    while (*p == '/') p++;
+    for (; *p; p++) {
         if (*p == '/') {
             *p = '\0';
             mkdir(tmp, 0777);
@@ -237,10 +258,13 @@ static void build_user_save_root(const VesperSaveCtx* ctx, const char* host_tid_
 void vesper_save_refresh_owner(VesperSaveCtx* ctx, const char* host_tid_str) {
     if (!ctx || !host_tid_str) return;
     snprintf(ctx->active_owner, sizeof(ctx->active_owner), "_stock");
-    if (ctx->user_count == 0) return;
+    ctx->has_initial_backup = false;
+    if (ctx->user_count == 0 || !host_tid_str[0]) return;
 
-    char root[320], marker[384];
+    char root[320], marker[384], init_bak[448];
     build_user_save_root(ctx, host_tid_str, root, sizeof(root));
+    snprintf(init_bak, sizeof(init_bak), "%s/_stock_initial_backup", root);
+    ctx->has_initial_backup = dir_exists(init_bak);
     snprintf(marker, sizeof(marker), "%s/.active_save", root);
 
     FILE* f = fopen(marker, "r");
@@ -263,18 +287,18 @@ bool vesper_save_probe_readonly(VesperSaveCtx* ctx, uint64_t host_tid, const cha
     slog(logf, "=== Vesper Read-Only Save Probe ===");
 
     if (!ctx || ctx->user_count == 0) {
-        snprintf(err_buf, err_len, "No Switch 2 user account available.");
-        slog(logf, "[ERR] %s", err_buf);
+        set_err(err_buf, err_len, "No Switch 2 user account available.");
+        slog(logf, "[ERR] No Switch 2 user account available.");
         if (logf) fclose(logf);
         return false;
     }
 
     const VesperUser* u = &ctx->users[ctx->selected_user];
-    slog(logf, "Host=%s  User='%s' (%s)", host_tid_str, u->nickname, u->uid_hex);
+    slog(logf, "Host=%s  User='%s' (%s)", host_tid_str ? host_tid_str : "", u->nickname, u->uid_hex);
 
     Result rc = fsdevMountSaveData(SAVE_DEV_NAME, host_tid, u->uid);
     if (R_FAILED(rc)) {
-        snprintf(err_buf, err_len, "Mount save:/ failed (0x%x). Launch host once on '%s' first.", rc, u->nickname);
+        set_err(err_buf, err_len, "Mount save:/ failed (0x%x). Launch host once on '%s' first.", rc, u->nickname);
         slog(logf, "[ERR] fsdevMountSaveData failed: 0x%x", rc);
         if (logf) fclose(logf);
         return false;
@@ -299,8 +323,16 @@ bool vesper_save_swap_profile(VesperSaveCtx* ctx, uint64_t host_tid, const char*
     slog(logf, "=== Vesper Per-Profile Save Swap ===");
 
     if (!ctx || ctx->user_count == 0) {
-        snprintf(err_buf, err_len, "No Switch 2 account selected.");
-        slog(logf, "[ERR] %s", err_buf);
+        set_err(err_buf, err_len, "No Switch 2 account selected.");
+        slog(logf, "[ERR] No Switch 2 account selected.");
+        if (logf) fclose(logf);
+        return false;
+    }
+    if (!host_tid_str || !host_tid_str[0] || !target_profile || !target_profile[0] ||
+        strcmp(target_profile, ".") == 0 || strcmp(target_profile, "..") == 0 ||
+        strchr(target_profile, '/') != NULL || strchr(target_profile, '\\') != NULL) {
+        set_err(err_buf, err_len, "Invalid host or target profile name.");
+        slog(logf, "[ERR] Invalid host or target profile name.");
         if (logf) fclose(logf);
         return false;
     }
@@ -318,7 +350,7 @@ bool vesper_save_swap_profile(VesperSaveCtx* ctx, uint64_t host_tid, const char*
 
     Result rc = fsdevMountSaveData(SAVE_DEV_NAME, host_tid, u->uid);
     if (R_FAILED(rc)) {
-        snprintf(err_buf, err_len, "Cannot mount save:/ (0x%x) for '%s'.", rc, u->nickname);
+        set_err(err_buf, err_len, "Cannot mount save:/ (0x%x) for '%s'.", rc, u->nickname);
         slog(logf, "[ERR] fsdevMountSaveData failed: 0x%x", rc);
         if (logf) fclose(logf);
         return false;
@@ -328,8 +360,11 @@ bool vesper_save_swap_profile(VesperSaveCtx* ctx, uint64_t host_tid, const char*
     build_user_save_root(ctx, host_tid_str, user_root, sizeof(user_root));
     mkdir_p(user_root);
 
+    char prev_owner[128];
+    snprintf(prev_owner, sizeof(prev_owner), "%s", ctx->active_owner);
+
     /* 1. Permanent first-time _stock safety backup (never overwritten!) */
-    if (strcmp(ctx->active_owner, "_stock") == 0) {
+    if (strcmp(prev_owner, "_stock") == 0) {
         char init_bak[448];
         snprintf(init_bak, sizeof(init_bak), "%s/_stock_initial_backup", user_root);
         if (!dir_exists(init_bak)) {
@@ -338,27 +373,28 @@ bool vesper_save_swap_profile(VesperSaveCtx* ctx, uint64_t host_tid, const char*
             if (copy_tree(SAVE_MOUNT, init_bak, &n, logf) != 0) {
                 clear_dir_contents(init_bak, true);
                 fsdevUnmountDevice(SAVE_DEV_NAME);
-                snprintf(err_buf, err_len, "Initial _stock backup failed — save:/ untouched!");
+                set_err(err_buf, err_len, "Initial _stock backup failed — save:/ untouched!");
                 if (logf) fclose(logf);
                 return false;
             }
+            ctx->has_initial_backup = true;
             slog(logf, "Saved %zu file(s) to _stock_initial_backup.", n);
         }
     }
 
-    /* 2. Backup current save:/ into <active_owner>.tmp, then atomic rename -> <active_owner> */
+    /* 2. Backup current save:/ into <prev_owner>.tmp, then atomic rename -> <prev_owner> */
     char cur_dir[448], tmp_dir[460], bak_dir[460];
-    snprintf(cur_dir, sizeof(cur_dir), "%s/%s", user_root, ctx->active_owner);
-    snprintf(tmp_dir, sizeof(tmp_dir), "%s/%s.tmp", user_root, ctx->active_owner);
-    snprintf(bak_dir, sizeof(bak_dir), "%s/%s.bak", user_root, ctx->active_owner);
+    snprintf(cur_dir, sizeof(cur_dir), "%s/%s", user_root, prev_owner);
+    snprintf(tmp_dir, sizeof(tmp_dir), "%s/%s.tmp", user_root, prev_owner);
+    snprintf(bak_dir, sizeof(bak_dir), "%s/%s.bak", user_root, prev_owner);
 
     clear_dir_contents(tmp_dir, true);
     size_t backed_up = 0;
     if (copy_tree(SAVE_MOUNT, tmp_dir, &backed_up, logf) != 0) {
         clear_dir_contents(tmp_dir, true);
         fsdevUnmountDevice(SAVE_DEV_NAME);
-        snprintf(err_buf, err_len, "Backup of '%s' failed — save:/ was NOT modified!", ctx->active_owner);
-        slog(logf, "[ERR] %s", err_buf);
+        set_err(err_buf, err_len, "Backup of '%s' failed — save:/ was NOT modified!", prev_owner);
+        slog(logf, "[ERR] Backup of '%s' failed — save:/ was NOT modified!", prev_owner);
         if (logf) fclose(logf);
         return false;
     }
@@ -368,59 +404,99 @@ bool vesper_save_swap_profile(VesperSaveCtx* ctx, uint64_t host_tid, const char*
     if (rename(tmp_dir, cur_dir) != 0) {
         if (dir_exists(bak_dir)) rename(bak_dir, cur_dir);
         fsdevUnmountDevice(SAVE_DEV_NAME);
-        snprintf(err_buf, err_len, "Backup rename failed — save:/ was NOT modified!");
-        slog(logf, "[ERR] %s", err_buf);
+        set_err(err_buf, err_len, "Backup rename failed — save:/ was NOT modified!");
+        slog(logf, "[ERR] Backup rename failed — save:/ was NOT modified!");
         if (logf) fclose(logf);
         return false;
     }
     clear_dir_contents(bak_dir, true);
     slog(logf, "[OK] Backed up %zu file(s) from save:/ -> %s", backed_up, cur_dir);
 
-    /* 3. Clear save:/ now that backup is 100% verified on SD, then commit so journal space is freed */
-    if (clear_dir_contents(SAVE_MOUNT, false) != 0) {
-        fsdevUnmountDevice(SAVE_DEV_NAME);
-        snprintf(err_buf, err_len, "Failed clearing save:/ (backup is safe on SD!).");
-        slog(logf, "[ERR] %s", err_buf);
-        if (logf) fclose(logf);
-        return false;
-    }
-    fsdevCommitDevice(SAVE_DEV_NAME);
-
-    /* 4. Restore target profile's save from SD (if any exists yet) */
-    char tgt_dir[448];
-    snprintf(tgt_dir, sizeof(tgt_dir), "%s/%s", user_root, target_profile);
-    size_t restored = 0;
-    if (dir_exists(tgt_dir)) {
-        if (copy_tree(tgt_dir, SAVE_MOUNT, &restored, logf) != 0) {
-            fsdevUnmountDevice(SAVE_DEV_NAME);
-            snprintf(err_buf, err_len, "Failed restoring save for '%s' (backups safe on SD).", target_profile);
-            slog(logf, "[ERR] %s", err_buf);
-            if (logf) fclose(logf);
-            return false;
-        }
-        slog(logf, "[OK] Restored %zu file(s) from %s -> save:/", restored, tgt_dir);
-    } else {
-        slog(logf, "[OK] Fresh clean save:/ prepared for '%s' (no prior save on SD yet).", target_profile);
-    }
-
-    /* 5. Commit save:/ and unmount */
-    rc = fsdevCommitDevice(SAVE_DEV_NAME);
-    fsdevUnmountDevice(SAVE_DEV_NAME);
-    if (R_FAILED(rc)) {
-        snprintf(err_buf, err_len, "fsdevCommitDevice(save) failed: 0x%x", rc);
-        slog(logf, "[ERR] %s", err_buf);
-        if (logf) fclose(logf);
-        return false;
-    }
-
-    /* 6. Update .active_save marker */
+    /* 2b. Mark .active_save as "_incomplete" BEFORE mutating save:/ so an aborted restore
+     * can never trick a future swap into overwriting prev_owner's intact SD backup! */
     char marker[384];
     snprintf(marker, sizeof(marker), "%s/.active_save", user_root);
-    FILE* mf = fopen(marker, "w");
-    if (mf) {
-        fprintf(mf, "%s\n", target_profile);
-        fclose(mf);
+    if (!write_active_marker(marker, "_incomplete")) {
+        fsdevUnmountDevice(SAVE_DEV_NAME);
+        set_err(err_buf, err_len, "Cannot write .active_save marker — save:/ untouched!");
+        slog(logf, "[ERR] Cannot write .active_save marker.");
+        if (logf) fclose(logf);
+        return false;
     }
+    snprintf(ctx->active_owner, sizeof(ctx->active_owner), "_incomplete");
+
+    /* 3. Clear save:/ now that backup is 100% verified on SD, then commit so journal space is freed */
+    bool swap_ok = true;
+    if (clear_dir_contents(SAVE_MOUNT, false) != 0) {
+        set_err(err_buf, err_len, "Failed clearing save:/ (backup is safe on SD!).");
+        slog(logf, "[ERR] Failed clearing save:/.");
+        swap_ok = false;
+    } else {
+        rc = fsdevCommitDevice(SAVE_DEV_NAME);
+        if (R_FAILED(rc)) {
+            set_err(err_buf, err_len, "Commit after clearing save:/ failed (0x%x).", rc);
+            slog(logf, "[ERR] Commit after clear failed: 0x%x", rc);
+            swap_ok = false;
+        }
+    }
+
+    /* 4. Restore target profile's save from SD (if any exists yet) */
+    if (swap_ok) {
+        char tgt_dir[448];
+        snprintf(tgt_dir, sizeof(tgt_dir), "%s/%s", user_root, target_profile);
+        size_t restored = 0;
+        if (dir_exists(tgt_dir)) {
+            if (copy_tree(tgt_dir, SAVE_MOUNT, &restored, logf) != 0) {
+                set_err(err_buf, err_len, "Failed restoring save for '%s' (backups safe on SD).", target_profile);
+                slog(logf, "[ERR] Failed restoring save for '%s'.", target_profile);
+                swap_ok = false;
+            } else {
+                slog(logf, "[OK] Restored %zu file(s) from %s -> save:/", restored, tgt_dir);
+            }
+        } else {
+            slog(logf, "[OK] Fresh clean save:/ prepared for '%s' (no prior save on SD yet).", target_profile);
+        }
+    }
+
+    /* 5. Commit save:/ (or roll back to prev_owner from cur_dir if anything failed) */
+    if (swap_ok) {
+        rc = fsdevCommitDevice(SAVE_DEV_NAME);
+        if (R_FAILED(rc)) {
+            set_err(err_buf, err_len, "fsdevCommitDevice(save) failed: 0x%x", rc);
+            slog(logf, "[ERR] fsdevCommitDevice(save) failed: 0x%x", rc);
+            swap_ok = false;
+        }
+    }
+
+    if (!swap_ok) {
+        bool rolled_back = false;
+        if (strcmp(prev_owner, "_incomplete") != 0 && dir_exists(cur_dir)) {
+            slog(logf, "[WARN] Attempting rollback of save:/ from '%s'...", cur_dir);
+            if (clear_dir_contents(SAVE_MOUNT, false) == 0 &&
+                R_SUCCEEDED(fsdevCommitDevice(SAVE_DEV_NAME))) {
+                size_t rb_files = 0;
+                if (copy_tree(cur_dir, SAVE_MOUNT, &rb_files, logf) == 0 &&
+                    R_SUCCEEDED(fsdevCommitDevice(SAVE_DEV_NAME))) {
+                    rolled_back = true;
+                    slog(logf, "[OK] Rollback restored %zu file(s) for '%s'.", rb_files, prev_owner);
+                }
+            }
+        }
+        fsdevUnmountDevice(SAVE_DEV_NAME);
+        if (rolled_back) {
+            write_active_marker(marker, prev_owner);
+            snprintf(ctx->active_owner, sizeof(ctx->active_owner), "%s", prev_owner);
+        } else {
+            slog(logf, "[WARN] Rollback did not complete; .active_save stays '_incomplete' to protect SD backups.");
+        }
+        if (logf) fclose(logf);
+        return false;
+    }
+
+    fsdevUnmountDevice(SAVE_DEV_NAME);
+
+    /* 6. Update .active_save marker to new owner */
+    write_active_marker(marker, target_profile);
     snprintf(ctx->active_owner, sizeof(ctx->active_owner), "%s", target_profile);
     slog(logf, "=== SAVE SWAP COMPLETE: '%s' now owns save:/ ===", target_profile);
     if (logf) fclose(logf);
@@ -440,17 +516,18 @@ bool vesper_save_restore_initial_backup(VesperSaveCtx* ctx, uint64_t host_tid, c
     FILE* logf = fopen("sdmc:/vesper-save.log", "w");
     slog(logf, "=== Vesper Factory Backup (_stock_initial_backup) Restore ===");
 
-    if (!ctx || ctx->user_count == 0) {
-        snprintf(err_buf, err_len, "No Switch 2 account selected.");
+    if (!ctx || ctx->user_count == 0 || !host_tid_str || !host_tid_str[0]) {
+        set_err(err_buf, err_len, "No Switch 2 account selected.");
         if (logf) fclose(logf);
         return false;
     }
-    char user_root[320], init_bak[448], stock_dir[448];
+    char user_root[320], init_bak[448], stock_dir[448], marker[384];
     build_user_save_root(ctx, host_tid_str, user_root, sizeof(user_root));
     snprintf(init_bak, sizeof(init_bak), "%s/_stock_initial_backup", user_root);
     snprintf(stock_dir, sizeof(stock_dir), "%s/_stock", user_root);
+    snprintf(marker, sizeof(marker), "%s/.active_save", user_root);
     if (!dir_exists(init_bak)) {
-        snprintf(err_buf, err_len, "No _stock_initial_backup exists yet for this Host & Account.");
+        set_err(err_buf, err_len, "No _stock_initial_backup exists yet for this Host & Account.");
         if (logf) fclose(logf);
         return false;
     }
@@ -458,14 +535,17 @@ bool vesper_save_restore_initial_backup(VesperSaveCtx* ctx, uint64_t host_tid, c
     const VesperUser* u = &ctx->users[ctx->selected_user];
     Result rc = fsdevMountSaveData(SAVE_DEV_NAME, host_tid, u->uid);
     if (R_FAILED(rc)) {
-        snprintf(err_buf, err_len, "Cannot mount save:/ (0x%x) for '%s'.", rc, u->nickname);
+        set_err(err_buf, err_len, "Cannot mount save:/ (0x%x) for '%s'.", rc, u->nickname);
         if (logf) fclose(logf);
         return false;
     }
 
+    write_active_marker(marker, "_incomplete");
+    snprintf(ctx->active_owner, sizeof(ctx->active_owner), "_incomplete");
+
     if (clear_dir_contents(SAVE_MOUNT, false) != 0) {
         fsdevUnmountDevice(SAVE_DEV_NAME);
-        snprintf(err_buf, err_len, "Failed clearing save:/ before restore.");
+        set_err(err_buf, err_len, "Failed clearing save:/ before restore.");
         if (logf) fclose(logf);
         return false;
     }
@@ -474,7 +554,7 @@ bool vesper_save_restore_initial_backup(VesperSaveCtx* ctx, uint64_t host_tid, c
     size_t restored = 0;
     if (copy_tree(init_bak, SAVE_MOUNT, &restored, logf) != 0) {
         fsdevUnmountDevice(SAVE_DEV_NAME);
-        snprintf(err_buf, err_len, "Failed copying _stock_initial_backup -> save:/.");
+        set_err(err_buf, err_len, "Failed copying _stock_initial_backup -> save:/.");
         if (logf) fclose(logf);
         return false;
     }
@@ -482,7 +562,7 @@ bool vesper_save_restore_initial_backup(VesperSaveCtx* ctx, uint64_t host_tid, c
     rc = fsdevCommitDevice(SAVE_DEV_NAME);
     fsdevUnmountDevice(SAVE_DEV_NAME);
     if (R_FAILED(rc)) {
-        snprintf(err_buf, err_len, "fsdevCommitDevice(save) failed: 0x%x", rc);
+        set_err(err_buf, err_len, "fsdevCommitDevice(save) failed: 0x%x", rc);
         if (logf) fclose(logf);
         return false;
     }
@@ -492,20 +572,16 @@ bool vesper_save_restore_initial_backup(VesperSaveCtx* ctx, uint64_t host_tid, c
     size_t synced = 0;
     copy_tree(init_bak, stock_dir, &synced, logf);
 
-    char marker[384];
-    snprintf(marker, sizeof(marker), "%s/.active_save", user_root);
-    FILE* mf = fopen(marker, "w");
-    if (mf) {
-        fprintf(mf, "_stock\n");
-        fclose(mf);
-    }
+    write_active_marker(marker, "_stock");
     snprintf(ctx->active_owner, sizeof(ctx->active_owner), "_stock");
+    ctx->has_initial_backup = true;
     slog(logf, "[OK] Restored %zu file(s) from _stock_initial_backup -> save:/", restored);
     if (logf) fclose(logf);
     return true;
 }
 
 static void sanitize_sd_save_slug(const char* src, char* dst, size_t dst_len) {
+    if (!dst || dst_len == 0) return;
     size_t out = 0;
     if (src) {
         for (const unsigned char* p = (const unsigned char*)src; *p && out + 1 < dst_len; p++) {
@@ -516,10 +592,9 @@ static void sanitize_sd_save_slug(const char* src, char* dst, size_t dst_len) {
             }
         }
     }
-    if (out == 0 && dst_len > 5) {
+    dst[out] = '\0';
+    if (out == 0 || strcmp(dst, ".") == 0 || strcmp(dst, "..") == 0) {
         snprintf(dst, dst_len, "game");
-    } else {
-        dst[out] = '\0';
     }
 }
 

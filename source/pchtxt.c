@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 typedef struct {
     uint32_t offset;
@@ -75,6 +76,13 @@ bool vesper_pchtxt_convert_to_ips32(const char* pchtxt_path, const char* out_dir
 
     char line[1024];
     while (fgets(line, sizeof(line), f)) {
+        size_t raw_len = strlen(line);
+        if (raw_len == sizeof(line) - 1 && line[raw_len - 1] != '\n' && !feof(f)) {
+            /* Line exceeded 1023 bytes — reject truncated .pchtxt line rather than splicing */
+            fclose(f);
+            free_recs(recs, rec_count);
+            return false;
+        }
         strip_comment(line);
         char* s = trim_ws(line);
         if (!*s) continue;
@@ -88,6 +96,27 @@ bool vesper_pchtxt_convert_to_ips32(const char* pchtxt_path, const char* out_dir
                 len++;
             }
             nsobid[len] = '\0';
+            /* Fast early-exit BEFORE parsing the rest of the file if .disabled or up-to-date .ips32 exists */
+            if (len >= 16 && (len & 1) == 0) {
+                char early_ips[512];
+                char early_dis[528];
+                snprintf(early_ips, sizeof(early_ips), "%s/%s.ips32", out_dir, nsobid);
+                snprintf(early_dis, sizeof(early_dis), "%s/%s.ips32.disabled", out_dir, nsobid);
+                struct stat st_chk;
+                if (stat(early_dis, &st_chk) == 0 && S_ISREG(st_chk.st_mode)) {
+                    if (out_ips_path && out_ips_len) snprintf(out_ips_path, out_ips_len, "%s", early_ips);
+                    fclose(f);
+                    free_recs(recs, rec_count);
+                    return true;
+                }
+                if (stat(early_ips, &st_chk) == 0 && S_ISREG(st_chk.st_mode) &&
+                    st_chk.st_size >= 9 && st_chk.st_mtime >= src_st.st_mtime) {
+                    if (out_ips_path && out_ips_len) snprintf(out_ips_path, out_ips_len, "%s", early_ips);
+                    fclose(f);
+                    free_recs(recs, rec_count);
+                    return true;
+                }
+            }
             continue;
         }
         if (strcmp(s, "@enabled") == 0) { enabled = true; continue; }
@@ -121,11 +150,23 @@ bool vesper_pchtxt_convert_to_ips32(const char* pchtxt_path, const char* out_dir
         }
         if (!valid_off) continue;
         uint32_t off = (uint32_t)strtoul(off_s, NULL, 16) + offset_shift;
+        /* IPS32 reserves 0x45454F46 ("EEOF") as the end-of-file sentinel */
+        if (off == 0x45454F46u) {
+            fclose(f);
+            free_recs(recs, rec_count);
+            return false;
+        }
 
         uint8_t payload[512];
         size_t plen = 0;
         if (val_str[0] == '"') {
-            for (const char* p = val_str + 1; *p && *p != '"' && plen < sizeof(payload); p++) {
+            const char* p = val_str + 1;
+            for (; *p && *p != '"'; p++) {
+                if (plen >= sizeof(payload)) {
+                    fclose(f);
+                    free_recs(recs, rec_count);
+                    return false;
+                }
                 if (*p == '\\' && p[1]) {
                     p++;
                     if (*p == 'n') payload[plen++] = '\n';
@@ -136,6 +177,11 @@ bool vesper_pchtxt_convert_to_ips32(const char* pchtxt_path, const char* out_dir
                 } else {
                     payload[plen++] = (uint8_t)*p;
                 }
+            }
+            if (*p != '"') {
+                fclose(f);
+                free_recs(recs, rec_count);
+                return false;
             }
         } else {
             /* Strip optional 0x prefix and any internal spaces */
@@ -150,7 +196,12 @@ bool vesper_pchtxt_convert_to_ips32(const char* pchtxt_path, const char* out_dir
                 if (hi < 0) {
                     hi = v;
                 } else {
-                    if (plen < sizeof(payload)) payload[plen++] = (uint8_t)((hi << 4) | v);
+                    if (plen >= sizeof(payload)) {
+                        fclose(f);
+                        free_recs(recs, rec_count);
+                        return false;
+                    }
+                    payload[plen++] = (uint8_t)((hi << 4) | v);
                     hi = -1;
                 }
             }
@@ -206,13 +257,19 @@ bool vesper_pchtxt_convert_to_ips32(const char* pchtxt_path, const char* out_dir
         return true;
     }
 
-    FILE* out = fopen(ips_path, "wb");
+    char tmp_path[528];
+    char old_path[528];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", ips_path);
+    snprintf(old_path, sizeof(old_path), "%s.old", ips_path);
+    unlink(tmp_path);
+
+    FILE* out = fopen(tmp_path, "wb");
     if (!out) {
         free_recs(recs, rec_count);
         return false;
     }
-    fwrite("IPS32", 1, 5, out);
-    for (size_t i = 0; i < rec_count; i++) {
+    bool wok = (fwrite("IPS32", 1, 5, out) == 5);
+    for (size_t i = 0; i < rec_count && wok; i++) {
         uint8_t hdr[6];
         hdr[0] = (uint8_t)((recs[i].offset >> 24) & 0xFF);
         hdr[1] = (uint8_t)((recs[i].offset >> 16) & 0xFF);
@@ -220,12 +277,37 @@ bool vesper_pchtxt_convert_to_ips32(const char* pchtxt_path, const char* out_dir
         hdr[3] = (uint8_t)(recs[i].offset & 0xFF);
         hdr[4] = (uint8_t)((recs[i].len >> 8) & 0xFF);
         hdr[5] = (uint8_t)(recs[i].len & 0xFF);
-        fwrite(hdr, 1, 6, out);
-        fwrite(recs[i].data, 1, recs[i].len, out);
+        if (fwrite(hdr, 1, 6, out) != 6 ||
+            fwrite(recs[i].data, 1, recs[i].len, out) != recs[i].len) {
+            wok = false;
+        }
     }
-    fwrite("EEOF", 1, 4, out);
-    fflush(out);
-    fclose(out);
+    if (wok && fwrite("EEOF", 1, 4, out) != 4) wok = false;
+    if (wok && fflush(out) != 0) wok = false;
+    if (fclose(out) != 0) wok = false;
     free_recs(recs, rec_count);
+
+    if (!wok) {
+        unlink(tmp_path);
+        return false;
+    }
+
+    struct stat exist_st;
+    bool had_old = false;
+    if (stat(ips_path, &exist_st) == 0) {
+        unlink(old_path);
+        if (rename(ips_path, old_path) == 0) {
+            had_old = true;
+        } else {
+            unlink(tmp_path);
+            return false;
+        }
+    }
+    if (rename(tmp_path, ips_path) != 0) {
+        unlink(tmp_path);
+        if (had_old) rename(old_path, ips_path);
+        return false;
+    }
+    if (had_old) unlink(old_path);
     return true;
 }

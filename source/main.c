@@ -125,13 +125,16 @@ int main(int argc, char** argv) {
         snprintf(status, sizeof(status), "Welcome to KaiVesper! %zu console title(s) detected in Hosts tab.", cc->count);
         kind = TOAST_INFO;
     } else {
-        snprintf(status, sizeof(status), "Old stock kaiHEN detected — update to kaiHEN 20261201.1+ (or patched 20261117.1).");
+        snprintf(status, sizeof(status), "Old stock kaiHEN detected — update to patched kaiHEN 20261208-v14 in KaiVesper-Prep.");
         kind = TOAST_WARN;
     }
 
     vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, kind, false);
 
     s32 prev_touch_count = 0;
+    size_t filtered_ct[VESPER_MAX_CONSOLE_TITLES];
+    size_t filtered_ct_count = vesper_console_filter(cc, host_filter, filtered_ct, VESPER_MAX_CONSOLE_TITLES);
+    bool filter_dirty = false;
 
     while (appletMainLoop()) {
         padUpdate(&pad);
@@ -141,40 +144,75 @@ int main(int argc, char** argv) {
 
         bool dirty = false;
 
-        /* Precompute filtered console titles for Hosts tab */
-        size_t filtered_ct[VESPER_MAX_CONSOLE_TITLES];
-        size_t filtered_ct_count = vesper_console_filter(cc, host_filter, filtered_ct, VESPER_MAX_CONSOLE_TITLES);
-        if (filtered_ct_count > 0 && ct_idx >= filtered_ct_count) ct_idx = filtered_ct_count - 1;
+        if (filter_dirty) {
+            filtered_ct_count = vesper_console_filter(cc, host_filter, filtered_ct, VESPER_MAX_CONSOLE_TITLES);
+            if (filtered_ct_count > 0 && ct_idx >= filtered_ct_count) ct_idx = filtered_ct_count - 1;
+            else if (filtered_ct_count == 0) ct_idx = 0;
+            filter_dirty = false;
+        }
 
-        /* Touchscreen tap: sidebar tabs, library rows, or console hosts rows */
+        /* Touchscreen tap: modal rows, sidebar tabs, library/hosts/system rows */
         HidTouchScreenState tstate = {0};
         if (hidGetTouchScreenStates(&tstate, 1)) {
             if (tstate.count > 0 && prev_touch_count == 0) {
                 int tx = (int)tstate.touches[0].x;
                 int ty = (int)tstate.touches[0].y;
-                int hit_tab = vesper_gui_hit_test_tab(tx, ty);
-                if (hit_tab >= 0 && hit_tab < TAB_COUNT) {
-                    tab = (KaiVesperTab)hit_tab;
-                    dirty = true;
-                } else if (tab == TAB_LIBRARY) {
-                    int hit_sec = vesper_gui_hit_test_section(cat, tx, ty);
-                    if (hit_sec >= 0 && (size_t)hit_sec < cat->host_count && (size_t)hit_sec != host_idx) {
-                        host_idx = (size_t)hit_sec;
-                        prof_idx = 0;
-                        vesper_save_refresh_owner(&sv, cat->hosts[host_idx].title_id_str);
+                if (tab == TAB_LIBRARY && patch_modal.open &&
+                    cat->host_count > 0 && host_idx < cat->host_count &&
+                    prof_idx < cat->hosts[host_idx].profile_count) {
+                    const VesperProfile* mp = &cat->hosts[host_idx].profiles[prof_idx];
+                    int hit_p = vesper_gui_hit_test_patch_row(mp, patch_modal.selected_idx, tx, ty);
+                    if (hit_p == -2) {
+                        patch_modal.open = false;
                         dirty = true;
-                    } else {
-                        int hit = vesper_gui_hit_test_card(cat, host_idx, prof_idx, tx, ty);
-                        if (hit >= 0 && (size_t)hit != prof_idx) {
-                            prof_idx = (size_t)hit;
+                    } else if (hit_p >= 0) {
+                        patch_modal.selected_idx = (size_t)hit_p;
+                        kDown |= HidNpadButton_A;
+                        dirty = true;
+                    }
+                } else {
+                    int hit_tab = vesper_gui_hit_test_tab(tx, ty);
+                    if (hit_tab >= 0 && hit_tab < TAB_COUNT) {
+                        tab = (KaiVesperTab)hit_tab;
+                        dirty = true;
+                    } else if (tab == TAB_LIBRARY) {
+                        int hit_sec = vesper_gui_hit_test_section(cat, tx, ty);
+                        if (hit_sec >= 0 && (size_t)hit_sec < cat->host_count && (size_t)hit_sec != host_idx) {
+                            host_idx = (size_t)hit_sec;
+                            prof_idx = 0;
+                            vesper_save_refresh_owner(&sv, cat->hosts[host_idx].title_id_str);
+                            dirty = true;
+                        } else {
+                            int hit = vesper_gui_hit_test_card(cat, host_idx, prof_idx, tx, ty);
+                            if (hit >= 0 && (size_t)hit != prof_idx) {
+                                prof_idx = (size_t)hit;
+                                dirty = true;
+                            }
+                        }
+                    } else if (tab == TAB_HOSTS) {
+                        int hit_flt = vesper_gui_hit_test_host_filter(tx, ty);
+                        if (hit_flt >= 0 && hit_flt < 4 && (HostFilterMode)hit_flt != host_filter) {
+                            host_filter = (HostFilterMode)hit_flt;
+                            ct_idx = 0;
+                            filter_dirty = true;
+                            dirty = true;
+                        } else {
+                            int hit = vesper_gui_hit_test_host_row(filtered_ct_count, ct_idx, tx, ty);
+                            if (hit >= 0 && (size_t)hit != ct_idx) {
+                                ct_idx = (size_t)hit;
+                                dirty = true;
+                            }
+                        }
+                    } else if (tab == TAB_SYSTEM) {
+                        int hit_sys = vesper_gui_hit_test_system_item(tx, ty);
+                        if (hit_sys >= 0 && hit_sys < 8) {
+                            if (kh.sys_sel == (size_t)hit_sys) {
+                                kDown |= HidNpadButton_A;
+                            } else {
+                                kh.sys_sel = (size_t)hit_sys;
+                            }
                             dirty = true;
                         }
-                    }
-                } else if (tab == TAB_HOSTS) {
-                    int hit = vesper_gui_hit_test_host_row(filtered_ct_count, ct_idx, tx, ty);
-                    if (hit >= 0 && (size_t)hit != ct_idx) {
-                        ct_idx = (size_t)hit;
-                        dirty = true;
                     }
                 }
             }
@@ -271,7 +309,10 @@ int main(int argc, char** argv) {
                 if (vesper_console_select_host(cc, t, err, sizeof(err))) {
                     vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str, cc->selected_s2e_str);
                     if (host_idx >= cat->host_count) host_idx = 0;
-                    if (cat->host_count > 0 && prof_idx >= cat->hosts[host_idx].profile_count) prof_idx = 0;
+                    if (cat->host_count > 0) {
+                        if (prof_idx >= cat->hosts[host_idx].profile_count) prof_idx = 0;
+                        vesper_save_refresh_owner(&sv, cat->hosts[host_idx].title_id_str);
+                    }
                     snprintf(status, sizeof(status),
                              "%s Host set: '%s'! Games of this class will auto-route here.",
                              t->is_switch1 ? "SW1" : (t->is_s2e ? "S2E" : "SW2"), t->name);
@@ -284,6 +325,7 @@ int main(int argc, char** argv) {
             } else if (kDown & HidNpadButton_X) {
                 host_filter = (HostFilterMode)((host_filter + 1) % 4);
                 ct_idx = 0;
+                filter_dirty = true;
                 snprintf(status, sizeof(status), "Filter: %s",
                          host_filter == HOST_FILTER_SW1 ? "Switch 1 (01...) only"
                          : host_filter == HOST_FILTER_SW2 ? "Native Switch 2 (04...) only"
@@ -296,7 +338,9 @@ int main(int argc, char** argv) {
                 vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, TOAST_INFO, true);
                 vesper_console_scan(cc);
                 vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str, cc->selected_s2e_str);
+                kh.lfs_has_any_active = kh.has_native_lfs && vesper_kaihen_lfs_has_any_active(NULL, 0);
                 ct_idx = 0;
+                filter_dirty = true;
                 snprintf(status, sizeof(status), "Found %zu installed title(s) on console.", cc->count);
                 kind = TOAST_OK;
                 dirty = true;
@@ -487,6 +531,8 @@ int main(int argc, char** argv) {
             vesper_console_scan(cc);
             vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str, cc->selected_s2e_str);
             vesper_fs_query_resident(&kh, &rs);
+            kh.lfs_has_any_active = kh.has_native_lfs && vesper_kaihen_lfs_has_any_active(NULL, 0);
+            filter_dirty = true;
             if (host_idx >= cat->host_count) host_idx = 0;
             if (cat->host_count > 0) {
                 if (prof_idx >= cat->hosts[host_idx].profile_count) prof_idx = 0;
@@ -694,6 +740,7 @@ int main(int argc, char** argv) {
                     if (vesper_kaihen_lfs_activate(eff_tid, p, &sopts, &was_swap, &standin_inj, err, sizeof(err))) {
                         patches_dirty = false;
                         opts_dirty = false;
+                        kh.lfs_has_any_active = true;
                         vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str, cc->selected_s2e_str);
                         for (size_t hi = 0; hi < cat->host_count; hi++) {
                             if (cat->hosts[hi].is_switch1 == saved_sw1 &&
@@ -780,6 +827,7 @@ int main(int argc, char** argv) {
                 }
             } else if (kh.has_native_lfs) {
                 if (vesper_kaihen_lfs_deactivate_gen(h->is_switch1, err, sizeof(err))) {
+                    kh.lfs_has_any_active = vesper_kaihen_lfs_has_any_active(NULL, 0);
                     vesper_scan_sd(cat, cc->selected_sw1_str, cc->selected_sw2_str, cc->selected_s2e_str);
                     if (host_idx >= cat->host_count) host_idx = 0;
                     if (cat->host_count > 0 && prof_idx >= cat->hosts[host_idx].profile_count) prof_idx = 0;
@@ -809,6 +857,8 @@ int main(int argc, char** argv) {
     next_frame:
         if (dirty) {
             vesper_gui_render(tab, &kh, &rs, &sv, cat, cc, &sd_space, &patch_modal, host_idx, prof_idx, host_filter, ct_idx, status, kind, false);
+        } else {
+            svcSleepThread(16000000ULL);
         }
     }
 

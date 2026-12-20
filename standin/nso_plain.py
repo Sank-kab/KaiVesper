@@ -46,8 +46,10 @@ def lz4_block(src, size):
 
 
 def main(src, dst):
-    d = open(src, 'rb').read()
-    assert d[:4] == b'NSO0', 'not an NSO'
+    with open(src, 'rb') as f:
+        d = f.read()
+    if len(d) < 0x100 or d[:4] != b'NSO0':
+        raise ValueError(f'{src}: not a valid NSO0 binary')
     h = bytearray(d[:0x100])
     flags = struct.unpack_from('<I', h, 0xC)[0]
     name_off, name_size = struct.unpack_from('<I', h, 0x1C)[0], struct.unpack_from('<I', h, 0x2C)[0]
@@ -69,8 +71,12 @@ def main(src, dst):
         body += segs[i]
         pos += len(segs[i])
     struct.pack_into('<I', h, 0xC, flags & ~7 & ~(1 << 5))
-    open(dst, 'wb').write(bytes(h) + bytes(body))
+    with open(dst, 'wb') as f:
+        f.write(bytes(h) + bytes(body))
 
 
 if __name__ == '__main__':
+    if len(sys.argv) != 3:
+        sys.stderr.write('usage: nso_plain.py in.nso out.nso\n')
+        sys.exit(2)
     main(sys.argv[1], sys.argv[2])

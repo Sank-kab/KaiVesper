@@ -19,6 +19,7 @@ typedef struct {
     size_t user_count;
     size_t selected_user;
     bool auto_swap_enabled;
+    bool has_initial_backup; /* cached _stock_initial_backup status for active Host+User */
     char active_owner[128]; /* "_stock" or profile name currently inside save:/ */
 } VesperSaveCtx;
 

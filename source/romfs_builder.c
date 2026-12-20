@@ -11,6 +11,8 @@
 
 #define ROMFS_EMPTY      0xFFFFFFFFu
 #define ROMFS_DATA_START 0x200ULL
+#define ROMFS_MAX_DEPTH  32
+#define ROMFS_IOBUF_SIZE (2u * 1024u * 1024u)
 
 static inline uint64_t align_u64(uint64_t n, uint64_t a) {
     return (n + a - 1ULL) & ~(a - 1ULL);
@@ -46,7 +48,8 @@ static uint32_t romfs_name_hash(uint32_t parent_off, const char* name, uint32_t 
     return h;
 }
 
-static bool count_walk(const char* dir, size_t max_files, size_t* files, uint64_t* bytes) {
+static bool count_walk(const char* dir, int depth, size_t max_files, size_t* files, uint64_t* bytes) {
+    if (depth >= ROMFS_MAX_DEPTH) return false;
     DIR* d = opendir(dir);
     if (!d) return false;
     struct dirent* ent;
@@ -58,7 +61,7 @@ static bool count_walk(const char* dir, size_t max_files, size_t* files, uint64_
         struct stat st;
         if (stat(full, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
-            if (!count_walk(full, max_files, files, bytes)) {
+            if (!count_walk(full, depth + 1, max_files, files, bytes)) {
                 closedir(d);
                 return false;
             }
@@ -79,7 +82,7 @@ bool vesper_romfs_count_dir(const char* dir_path, size_t max_files,
                             size_t* out_files, uint64_t* out_bytes) {
     size_t f = 0;
     uint64_t b = 0;
-    bool ok = count_walk(dir_path, max_files, &f, &b);
+    bool ok = count_walk(dir_path, 0, max_files, &f, &b);
     if (out_files) *out_files = f;
     if (out_bytes) *out_bytes = b;
     return ok;
@@ -202,10 +205,14 @@ static int cmp_str_ptr(const void* a, const void* b) {
 }
 
 static bool scan_recursive(RomfsTree* t, const char* cur_full, const char* cur_rel,
-                           int32_t parent_idx, char* err, size_t err_len) {
+                           int32_t parent_idx, int depth, char* err, size_t err_len) {
+    if (depth >= ROMFS_MAX_DEPTH) {
+        if (err && err_len) snprintf(err, err_len, "RomFS directory nesting too deep (>= %d).", ROMFS_MAX_DEPTH);
+        return false;
+    }
     DIR* d = opendir(cur_full);
     if (!d) {
-        snprintf(err, err_len, "Cannot open romfs directory: %.120s", cur_full);
+        if (err && err_len) snprintf(err, err_len, "Cannot open romfs directory: %.120s", cur_full);
         return false;
     }
 
@@ -263,7 +270,7 @@ static bool scan_recursive(RomfsTree* t, const char* cur_full, const char* cur_r
                 ok = false;
                 break;
             }
-            if (!scan_recursive(t, child_full, child_rel, idx, err, err_len)) {
+            if (!scan_recursive(t, child_full, child_rel, idx, depth + 1, err, err_len)) {
                 ok = false;
                 break;
             }
@@ -303,7 +310,7 @@ bool vesper_romfs_build_image(const char* romfs_dir,
         return false;
     }
 
-    if (!scan_recursive(&tree, romfs_dir, "", 0, err_buf, err_len)) {
+    if (!scan_recursive(&tree, romfs_dir, "", 0, 0, err_buf, err_len)) {
         tree_free(&tree);
         return false;
     }
@@ -422,15 +429,25 @@ bool vesper_romfs_build_image(const char* romfs_dir,
     put_u64_le(header + 72, ROMFS_DATA_START);
 
     char tmp_path[1024];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", out_image_path);
+    int tpn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", out_image_path);
+    if (tpn <= 0 || (size_t)tpn >= sizeof(tmp_path)) {
+        if (err_buf && err_len) snprintf(err_buf, err_len, "Output path too long.");
+        free(dir_hash); free(file_hash); free(dir_table); free(file_table); free(copy_buf);
+        tree_free(&tree);
+        return false;
+    }
     unlink(tmp_path);
 
     FILE* out = fopen(tmp_path, "wb");
     if (!out) {
-        snprintf(err_buf, err_len, "Cannot create %.120s: %s", tmp_path, strerror(errno));
+        if (err_buf && err_len) snprintf(err_buf, err_len, "Cannot create %.120s: %s", tmp_path, strerror(errno));
         free(dir_hash); free(file_hash); free(dir_table); free(file_table); free(copy_buf);
         tree_free(&tree);
         return false;
+    }
+    char* io_buf = (char*)malloc(ROMFS_IOBUF_SIZE);
+    if (io_buf) {
+        setvbuf(out, io_buf, _IOFBF, ROMFS_IOBUF_SIZE);
     }
 
     bool ok = true;
@@ -516,18 +533,38 @@ bool vesper_romfs_build_image(const char* romfs_dir,
     }
 
     if (fclose(out) != 0 && ok) {
-        snprintf(err_buf, err_len, "Failed flushing romfs.bin to SD.");
+        if (err_buf && err_len) snprintf(err_buf, err_len, "Failed flushing romfs.bin to SD.");
         ok = false;
     }
+    free(io_buf);
 
     if (ok) {
-        unlink(out_image_path);
-        if (rename(tmp_path, out_image_path) != 0) {
-            snprintf(err_buf, err_len, "Failed finalizing romfs.bin: %s", strerror(errno));
-            unlink(tmp_path);
-            ok = false;
-        } else if (progress_cb) {
-            progress_cb(tree.total_file_bytes, tree.total_file_bytes, tree.file_count, tree.file_count, user_data);
+        char old_path[1040];
+        snprintf(old_path, sizeof(old_path), "%s.old", out_image_path);
+        struct stat exist_st;
+        bool moved_old = false;
+        if (stat(out_image_path, &exist_st) == 0) {
+            unlink(old_path);
+            if (rename(out_image_path, old_path) == 0) {
+                moved_old = true;
+            } else {
+                if (err_buf && err_len) snprintf(err_buf, err_len, "Failed backing up existing romfs.bin: %s", strerror(errno));
+                unlink(tmp_path);
+                ok = false;
+            }
+        }
+        if (ok) {
+            if (rename(tmp_path, out_image_path) != 0) {
+                if (err_buf && err_len) snprintf(err_buf, err_len, "Failed finalizing romfs.bin: %s", strerror(errno));
+                unlink(tmp_path);
+                if (moved_old) rename(old_path, out_image_path);
+                ok = false;
+            } else {
+                if (moved_old) unlink(old_path);
+                if (progress_cb) {
+                    progress_cb(tree.total_file_bytes, tree.total_file_bytes, tree.file_count, tree.file_count, user_data);
+                }
+            }
         }
     } else {
         unlink(tmp_path);

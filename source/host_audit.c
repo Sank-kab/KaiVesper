@@ -272,6 +272,7 @@ static void dump_recent_erpt(Service* sm_srv, FILE* f) {
                         .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
                         .buffers = { { g_erpt_read_chunk, chunk } });
                     if (R_FAILED(rrc) || got == 0) break;
+                    if (got > chunk) got = (u32)chunk;
                     memcpy(g_erpt_msg + total, g_erpt_read_chunk, got);
                     total += got;
                 }
@@ -357,5 +358,6 @@ void vesper_write_host_audit(const VesperConsoleCatalog* cc) {
         serviceClose(&sm_srv);
     }
     if (serviceIsActive(&hen)) serviceClose(&hen);
+    if (serviceIsActive(&ro)) serviceClose(&ro);
     fclose(f);
 }

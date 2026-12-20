@@ -13,6 +13,7 @@
 
 #define SD_ROOT_MOUNT "sdmc:/ns2jb-modloader"
 #define SD_ROOT_REL   "/ns2jb-modloader"
+#define SD_MAX_DEPTH  32
 
 static bool is_title_id(const char* s) {
     if (!s || strlen(s) != 16) return false;
@@ -269,22 +270,26 @@ static void convert_pchtxt_tree(const char* mount_dir, int depth) {
     closedir(d);
 }
 
-static void scan_patches_dir(VesperProfile* prof, const char* mount_dir, const char* rel_dir, const char* prefix) {
+static void scan_patches_dir(VesperProfile* prof, const char* mount_dir, const char* rel_dir, const char* prefix, int depth) {
+    if (depth >= SD_MAX_DEPTH) return;
     DIR* d = opendir(mount_dir);
     if (!d) return;
     struct dirent* ent;
     while ((ent = readdir(d)) != NULL && prof->patch_count < VESPER_MAX_PATCHES) {
         if (is_ignored(ent->d_name)) continue;
         char full[VESPER_MAX_PATH];
-        snprintf(full, sizeof(full), "%s/%s", mount_dir, ent->d_name);
+        int fn = snprintf(full, sizeof(full), "%s/%s", mount_dir, ent->d_name);
+        if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
         struct stat st;
         if (stat(full, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
             char sub_rel[VESPER_MAX_PATH];
             char sub_pre[VESPER_MAX_NAME];
-            snprintf(sub_rel, sizeof(sub_rel), "%s/%s", rel_dir, ent->d_name);
-            snprintf(sub_pre, sizeof(sub_pre), "%s/%s", prefix, ent->d_name);
-            scan_patches_dir(prof, full, sub_rel, sub_pre);
+            int rn = snprintf(sub_rel, sizeof(sub_rel), "%s/%s", rel_dir, ent->d_name);
+            int pn = snprintf(sub_pre, sizeof(sub_pre), "%s/%s", prefix, ent->d_name);
+            if (rn > 0 && (size_t)rn < sizeof(sub_rel) && pn > 0 && (size_t)pn < sizeof(sub_pre)) {
+                scan_patches_dir(prof, full, sub_rel, sub_pre, depth + 1);
+            }
         } else if (S_ISREG(st.st_mode)) {
             bool is_en = ends_with_ci(ent->d_name, ".ips") || ends_with_ci(ent->d_name, ".ips32");
             bool is_dis = ends_with_ci(ent->d_name, ".ips.disabled") || ends_with_ci(ent->d_name, ".ips32.disabled");
@@ -302,7 +307,8 @@ static void scan_patches_dir(VesperProfile* prof, const char* mount_dir, const c
     closedir(d);
 }
 
-static bool scan_profile_dir(VesperProfile* prof, const char* name, const char* mount_dir, const char* rel_dir) {
+static bool scan_profile_dir(VesperProfile* prof, const char* name, const char* mount_dir, const char* rel_dir,
+                             const VesperLfsStagedCache* staged_cache) {
     memset(prof, 0, sizeof(*prof));
     snprintf(prof->name, sizeof(prof->name), "%s", name);
     snprintf(prof->display_name, sizeof(prof->display_name), "%s", name);
@@ -315,7 +321,7 @@ static bool scan_profile_dir(VesperProfile* prof, const char* name, const char* 
     /* If currently staged into sdmc:/kaihen/contents/<TID>/ by KaiVesper (kaiHEN 20261128+ mode),
      * scan its payload files from the staged location so the profile stays visible & marked ACTIVE! */
     char payload_mount[VESPER_MAX_PATH];
-    if (vesper_kaihen_lfs_find_staged(mount_dir, payload_mount, sizeof(payload_mount), prof->kaihen_lfs_host_tid)) {
+    if (vesper_kaihen_lfs_lookup_staged(staged_cache, mount_dir, payload_mount, sizeof(payload_mount), prof->kaihen_lfs_host_tid)) {
         prof->kaihen_lfs_active = true;
     } else {
         prof->kaihen_lfs_active = false;
@@ -396,7 +402,7 @@ static bool scan_profile_dir(VesperProfile* prof, const char* name, const char* 
     snprintf(patch_mount, sizeof(patch_mount), "%s/exefs_patches", mount_dir);
     snprintf(patch_rel, sizeof(patch_rel), "%s/exefs_patches", rel_dir);
     convert_pchtxt_tree(patch_mount, 0);
-    scan_patches_dir(prof, patch_mount, patch_rel, "exefs_patches");
+    scan_patches_dir(prof, patch_mount, patch_rel, "exefs_patches", 0);
 
     prof->ok = prof->has_exefs_nsp || prof->has_exefs_dir ||
                prof->has_romfs_bin || prof->has_romfs_dir ||
@@ -434,7 +440,8 @@ static VesperHost* find_or_add_host(VesperCatalog* out, const char* tid_str, boo
 
 static void scan_universal_folder(VesperCatalog* out, const char* sub,
                                   const char* sw1_host_tid, const char* sw2_host_tid, const char* s2e_host_tid,
-                                  bool is_sw1, bool force_s2e) {
+                                  bool is_sw1, bool force_s2e,
+                                  const VesperLfsStagedCache* staged_cache) {
     char mount_dir[VESPER_MAX_PATH], rel_dir[VESPER_MAX_PATH];
     snprintf(mount_dir, sizeof(mount_dir), "%s/%s", SD_ROOT_MOUNT, sub);
     snprintf(rel_dir, sizeof(rel_dir), "%s/%s", SD_ROOT_REL, sub);
@@ -454,7 +461,7 @@ static void scan_universal_folder(VesperCatalog* out, const char* sub,
         struct stat st;
         if (stat(pm, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
 
-        if (!scan_profile_dir(tmp_prof, ent->d_name, pm, pr)) continue;
+        if (!scan_profile_dir(tmp_prof, ent->d_name, pm, pr, staged_cache)) continue;
         if (force_s2e) tmp_prof->is_s2e_game = true;
 
         VesperHost* host = NULL;
@@ -491,6 +498,8 @@ void vesper_catalog_free(VesperCatalog* cat) {
 int vesper_scan_sd(VesperCatalog* out, const char* sw1_host_tid, const char* sw2_host_tid, const char* s2e_host_tid) {
     vesper_catalog_free(out);
     memset(out, 0, sizeof(*out));
+    VesperLfsStagedCache staged_cache;
+    vesper_kaihen_lfs_load_staged_cache(&staged_cache);
     char contents_dir[VESPER_MAX_PATH];
     snprintf(contents_dir, sizeof(contents_dir), "%s/contents", SD_ROOT_MOUNT);
 
@@ -530,7 +539,7 @@ int vesper_scan_sd(VesperCatalog* out, const char* sw1_host_tid, const char* sw2
                     snprintf(pr, sizeof(pr), "%s/%s", games_rel, gent->d_name);
                     struct stat pst;
                     if (stat(pm, &pst) != 0 || !S_ISDIR(pst.st_mode)) continue;
-                    if (scan_profile_dir(&host->profiles[host->profile_count], gent->d_name, pm, pr)) {
+                    if (scan_profile_dir(&host->profiles[host->profile_count], gent->d_name, pm, pr, &staged_cache)) {
                         host->profile_count++;
                     }
                 }
@@ -548,11 +557,14 @@ int vesper_scan_sd(VesperCatalog* out, const char* sw1_host_tid, const char* sw2
                     if (fgets(line, sizeof(line), mf)) {
                         size_t n = strlen(line);
                         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ')) line[--n] = '\0';
-                        if (line[0]) snprintf(direct_name, sizeof(direct_name), "%s", line);
+                        if (line[0] && strcmp(line, ".") != 0 && strcmp(line, "..") != 0 &&
+                            strchr(line, '/') == NULL && strchr(line, '\\') == NULL) {
+                            snprintf(direct_name, sizeof(direct_name), "%s", line);
+                        }
                     }
                     fclose(mf);
                 }
-                if (scan_profile_dir(&host->profiles[host->profile_count], direct_name, host_mount, host_rel)) {
+                if (scan_profile_dir(&host->profiles[host->profile_count], direct_name, host_mount, host_rel, &staged_cache)) {
                     host->profile_count++;
                 }
             }
@@ -566,9 +578,9 @@ int vesper_scan_sd(VesperCatalog* out, const char* sw1_host_tid, const char* sw2
     }
 
     /* Also scan universal drop-in folders into dedicated SW2, S2E, and SW1 sections */
-    scan_universal_folder(out, "sw1", sw1_host_tid, sw2_host_tid, s2e_host_tid, true,  false);
-    scan_universal_folder(out, "sw2", sw1_host_tid, sw2_host_tid, s2e_host_tid, false, false);
-    scan_universal_folder(out, "s2e", sw1_host_tid, sw2_host_tid, s2e_host_tid, false, true);
+    scan_universal_folder(out, "sw1", sw1_host_tid, sw2_host_tid, s2e_host_tid, true,  false, &staged_cache);
+    scan_universal_folder(out, "sw2", sw1_host_tid, sw2_host_tid, s2e_host_tid, false, false, &staged_cache);
+    scan_universal_folder(out, "s2e", sw1_host_tid, sw2_host_tid, s2e_host_tid, false, true,  &staged_cache);
 
     for (size_t hi = 0; hi < out->host_count; hi++) {
         if (out->hosts[hi].profile_count > 1) {

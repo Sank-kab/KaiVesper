@@ -10,7 +10,7 @@
 typedef struct {
     uint8_t  bits[17];
     uint8_t  vals[256];
-    uint16_t maxcode[18];
+    int32_t  maxcode[18];
     int32_t  delta[18];
     uint8_t  fast_sym[256];
     uint8_t  fast_len[256];
@@ -67,6 +67,7 @@ static inline uint8_t clamp_u8(int x) {
 }
 
 static bool build_huff(JpegHuff* h) {
+    h->valid = false;
     memset(h->fast_len, 0, sizeof(h->fast_len));
     int code = 0;
     int k = 0;
@@ -75,10 +76,12 @@ static bool build_huff(JpegHuff* h) {
         int cnt = h->bits[l];
         for (int i = 0; i < cnt; i++) {
             if (k >= 256) return false;
+            if (code >= (1 << l)) return false;
             if (l <= 8) {
                 int shift = 8 - l;
                 int base = code << shift;
                 int n = 1 << shift;
+                if (base < 0 || base + n > 256) return false;
                 for (int j = 0; j < n; j++) {
                     h->fast_sym[base + j] = h->vals[k];
                     h->fast_len[base + j] = (uint8_t)l;
@@ -87,7 +90,7 @@ static bool build_huff(JpegHuff* h) {
             code++;
             k++;
         }
-        h->maxcode[l] = (uint16_t)code;
+        h->maxcode[l] = (int32_t)code;
         code <<= 1;
     }
     h->valid = true;
@@ -165,7 +168,7 @@ static void idct_8x8(const int32_t in[64], uint8_t out[64]) {
         int32_t s0 = in[i + 0], s1 = in[i + 8], s2 = in[i + 16], s3 = in[i + 24];
         int32_t s4 = in[i + 32], s5 = in[i + 40], s6 = in[i + 48], s7 = in[i + 56];
         if ((s1 | s2 | s3 | s4 | s5 | s6 | s7) == 0) {
-            int32_t dc = s0 << 2;
+            int32_t dc = s0 * 4;
             tmp[i + 0] = tmp[i + 8] = tmp[i + 16] = tmp[i + 24] = dc;
             tmp[i + 32] = tmp[i + 40] = tmp[i + 48] = tmp[i + 56] = dc;
             continue;
@@ -174,8 +177,8 @@ static void idct_8x8(const int32_t in[64], uint8_t out[64]) {
         int32_t p1 = (p2 + p3) * 2217; /* 0.5411961 * 4096 */
         int32_t t2 = p1 + p3 * (-7567); /* -1.847759065 * 4096 */
         int32_t t3 = p1 + p2 * 3135;    /*  0.765366865 * 4096 */
-        int32_t t0 = (s0 + s4) << 12;
-        int32_t t1 = (s0 - s4) << 12;
+        int32_t t0 = (s0 + s4) * 4096;
+        int32_t t1 = (s0 - s4) * 4096;
         int32_t x0 = t0 + t3 + 512;
         int32_t x3 = t0 - t3 + 512;
         int32_t x1 = t1 + t2 + 512;
@@ -217,8 +220,8 @@ static void idct_8x8(const int32_t in[64], uint8_t out[64]) {
         int32_t p1 = (p2 + p3) * 2217;
         int32_t t2 = p1 + p3 * (-7567);
         int32_t t3 = p1 + p2 * 3135;
-        int32_t t0 = (s0 + s4) << 12;
-        int32_t t1 = (s0 - s4) << 12;
+        int32_t t0 = (s0 + s4) * 4096;
+        int32_t t1 = (s0 - s4) * 4096;
         int32_t x0 = t0 + t3 + 65536 + (128 << 17);
         int32_t x3 = t0 - t3 + 65536 + (128 << 17);
         int32_t x1 = t1 + t2 + 65536 + (128 << 17);

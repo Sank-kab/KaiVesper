@@ -138,7 +138,7 @@ static bool decode_stored(InfState* s) {
     uint16_t len = (uint16_t)s->in[s->in_pos] | ((uint16_t)s->in[s->in_pos + 1] << 8);
     uint16_t nlen = (uint16_t)s->in[s->in_pos + 2] | ((uint16_t)s->in[s->in_pos + 3] << 8);
     s->in_pos += 4;
-    if ((uint16_t)(len ^ 0xFFFFu) != nlen) return false;
+    if (((uint32_t)len ^ (uint32_t)nlen) != 0xFFFFu) return false;
     if (s->in_pos + len > s->in_len || s->out_pos + len > s->out_cap) return false;
     memcpy(s->out + s->out_pos, s->in + s->in_pos, len);
     s->in_pos += len;

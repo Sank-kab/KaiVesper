@@ -21,8 +21,16 @@ static bool dir_exists_simple(const char* path) {
 
 /* Creates every component after "sdmc:/" and verifies the target directory exists. */
 static bool mkdir_p_verified(const char* path, char* err_buf, size_t err_len) {
+    if (!path || !path[0]) {
+        if (err_buf && err_len) snprintf(err_buf, err_len, "Empty directory path.");
+        return false;
+    }
     char tmp[512];
-    snprintf(tmp, sizeof(tmp), "%s", path);
+    int n = snprintf(tmp, sizeof(tmp), "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) {
+        if (err_buf && err_len) snprintf(err_buf, err_len, "Directory path too long.");
+        return false;
+    }
 
     char* start = strstr(tmp, ":/");
     char* p = start ? (start + 2) : (tmp + 1);
@@ -122,7 +130,7 @@ static bool pick_best_lang_name(const NacpLanguageEntry* entries, size_t count, 
     return false;
 }
 
-static bool extract_nacp_title(NacpStruct* nacp, bool set_ok, NacpLanguageEntry* inflate_buf32,
+static bool extract_nacp_title(NacpStruct* nacp, int pref_lang, bool set_ok, NacpLanguageEntry* inflate_buf32,
                                char* out_name, size_t out_len) {
     out_name[0] = '\0';
 
@@ -141,16 +149,7 @@ static bool extract_nacp_title(NacpStruct* nacp, bool set_ok, NacpLanguageEntry*
                 size_t nentries = out_bytes / sizeof(NacpLanguageEntry);
                 if (nentries == 0 && out_bytes >= 0x200) nentries = 1;
                 if (nentries > 32) nentries = 32;
-                int pref = -1;
-                if (set_ok) {
-                    u64 lang_code = 0;
-                    SetLanguage sys_lang = SetLanguage_ENUS;
-                    if (R_SUCCEEDED(setGetSystemLanguage(&lang_code)) &&
-                        R_SUCCEEDED(setMakeLanguage(lang_code, &sys_lang))) {
-                        pref = (int)sys_lang;
-                    }
-                }
-                if (pick_best_lang_name(inflate_buf32, nentries, pref, out_name, out_len)) {
+                if (pick_best_lang_name(inflate_buf32, nentries, pref_lang, out_name, out_len)) {
                     return true;
                 }
             }
@@ -159,6 +158,9 @@ static bool extract_nacp_title(NacpStruct* nacp, bool set_ok, NacpLanguageEntry*
     }
 
     /* Standard TitlesDataFormat == 0: uncompressed NacpLanguageEntry[16] */
+    if (pref_lang >= 0) {
+        return pick_best_lang_name(nacp->lang_data.lang, 16, pref_lang, out_name, out_len);
+    }
     if (set_ok) {
         NacpLanguageEntry* lang = NULL;
         if (R_SUCCEEDED(nacpGetLanguageEntry(nacp, &lang)) && lang && lang->name[0]) {
@@ -350,10 +352,15 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
     if (logf) fprintf(logf, "=== KaiVesper Console Title Scan ===\n");
 
     bool set_ok = R_SUCCEEDED(setInitialize());
+    int pref_lang = -1;
     if (set_ok) {
         u64 sys_lang_code = 0;
         if (R_SUCCEEDED(setGetSystemLanguage(&sys_lang_code))) {
             out->system_lang_code = sys_lang_code;
+            SetLanguage sys_lang = SetLanguage_ENUS;
+            if (R_SUCCEEDED(setMakeLanguage(sys_lang_code, &sys_lang))) {
+                pref_lang = (int)sys_lang;
+            }
         }
     }
     NsApplicationRecord records[32];
@@ -418,6 +425,16 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
     if (logf) fprintf(logf, "ncmInitialize: %s\n", ncm_ok ? "OK" : "unavailable");
 
     if (ncm_ok) {
+        typedef struct {
+            u8 storage_id;
+            bool tried;
+            bool open;
+            NcmContentMetaDatabase db;
+        } CachedNcmDb;
+        CachedNcmDb db_cache[8];
+        memset(db_cache, 0, sizeof(db_cache));
+        size_t db_cache_count = 0;
+
         NsApplicationContentMetaStatus metas[32];
         NcmContentInfo cinfos[32];
         for (size_t i = 0; i < out->count; i++) {
@@ -440,9 +457,36 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
                 if (is_meta04 && !s2e_prog) {
                     s2e_prog = metas[m].application_id & ~0xFFFULL;
                 }
-                NcmContentMetaDatabase db;
-                memset(&db, 0, sizeof(db));
-                if (R_SUCCEEDED(ncmOpenContentMetaDatabase(&db, (NcmStorageId)metas[m].storageID))) {
+
+                /* Reuse cached open NcmContentMetaDatabase handle per storageID */
+                CachedNcmDb* slot = NULL;
+                for (size_t k = 0; k < db_cache_count; k++) {
+                    if (db_cache[k].storage_id == metas[m].storageID) {
+                        slot = &db_cache[k];
+                        break;
+                    }
+                }
+                if (!slot && db_cache_count < (sizeof(db_cache) / sizeof(db_cache[0]))) {
+                    slot = &db_cache[db_cache_count++];
+                    slot->storage_id = metas[m].storageID;
+                    slot->tried = true;
+                    slot->open = R_SUCCEEDED(ncmOpenContentMetaDatabase(&slot->db, (NcmStorageId)metas[m].storageID));
+                }
+
+                NcmContentMetaDatabase temp_db;
+                NcmContentMetaDatabase* active_db = NULL;
+                bool close_temp = false;
+                if (slot && slot->open) {
+                    active_db = &slot->db;
+                } else if (!slot) {
+                    memset(&temp_db, 0, sizeof(temp_db));
+                    if (R_SUCCEEDED(ncmOpenContentMetaDatabase(&temp_db, (NcmStorageId)metas[m].storageID))) {
+                        active_db = &temp_db;
+                        close_temp = true;
+                    }
+                }
+
+                if (active_db) {
                     NcmContentMetaKey key;
                     memset(&key, 0, sizeof(key));
                     key.id = metas[m].application_id;
@@ -450,10 +494,10 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
                     key.type = metas[m].meta_type;
                     key.install_type = NcmContentInstallType_Full;
 
-                    if (R_FAILED(ncmContentMetaDatabaseGetPlatform(&db, &platform, &key))) platform = 0;
+                    if (R_FAILED(ncmContentMetaDatabaseGetPlatform(active_db, &platform, &key))) platform = 0;
                     if (key.type == NcmContentMetaType_Application || key.type == NcmContentMetaType_Patch) {
                         s32 written = 0;
-                        if (R_SUCCEEDED(ncmContentMetaDatabaseListContentInfo(&db, &written, cinfos, 32, &key, 0))) {
+                        if (R_SUCCEEDED(ncmContentMetaDatabaseListContentInfo(active_db, &written, cinfos, 32, &key, 0))) {
                             for (s32 c = 0; c < written; c++) {
                                 if (cinfos[c].content_type == NcmContentType_Program && cinfos[c].id_offset > 0) {
                                     has_prog1 = true;
@@ -462,7 +506,7 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
                             }
                         }
                     }
-                    ncmContentMetaDatabaseClose(&db);
+                    if (close_temp) ncmContentMetaDatabaseClose(&temp_db);
                 }
 
                 bool meta_is_s2e = is_meta04 || (platform != 0) || has_prog1;
@@ -500,6 +544,9 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
                         (unsigned long long)t->app_tid);
             }
         }
+        for (size_t k = 0; k < db_cache_count; k++) {
+            if (db_cache[k].open) ncmContentMetaDatabaseClose(&db_cache[k].db);
+        }
         ncmExit();
     }
 
@@ -512,7 +559,7 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
 
     /* Pass 3: Per-title ControlData fallback (512 KiB buffer + raw DEFLATE decoder for TitlesDataFormat==1) */
     NsApplicationControlData* ctrl = (NsApplicationControlData*)calloc(1, CTRL_BUF_SIZE);
-    NsApplicationControlData* ctrl_s2e = (NsApplicationControlData*)calloc(1, CTRL_BUF_SIZE);
+    NsApplicationControlData* ctrl_s2e = (!ncm_ok) ? (NsApplicationControlData*)calloc(1, CTRL_BUF_SIZE) : NULL;
     NacpLanguageEntry* inflate_buf = (NacpLanguageEntry*)calloc(32, sizeof(NacpLanguageEntry));
 
     for (size_t i = 0; i < out->count; i++) {
@@ -590,7 +637,7 @@ void vesper_console_scan(VesperConsoleCatalog* out) {
             }
 
             if (!resolved[i]) {
-                if (extract_nacp_title(&ctrl->nacp, set_ok, inflate_buf, t->name, sizeof(t->name))) {
+                if (extract_nacp_title(&ctrl->nacp, pref_lang, set_ok, inflate_buf, t->name, sizeof(t->name))) {
                     resolved[i] = true;
                 } else if (logf) {
                     fprintf(logf, "  [NACP_EMPTY] %s fmt=%u csz=%u\n",

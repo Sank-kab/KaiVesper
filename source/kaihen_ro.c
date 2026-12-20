@@ -46,6 +46,7 @@ Result vesper_kaihen_open(VesperKaihenCtx* ctx) {
         ctx->open = true;
         ctx->has_fs_helpers = false;
         vesper_kaihen_lfs_probe(&ctx->has_native_lfs, &ctx->has_meta_merge, &ctx->has_direct_romfs);
+        ctx->lfs_has_any_active = ctx->has_native_lfs && vesper_kaihen_lfs_has_any_active(NULL, 0);
         return ctx->has_native_lfs ? 0 : rc;
     }
 

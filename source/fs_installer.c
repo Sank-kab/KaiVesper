@@ -264,6 +264,10 @@ static bool build_gateways(VesperKaihenCtx* kh, uint64_t fs_base, uint64_t rt_ad
 
     /* Helper: emit 16-byte gateway (ldr x16, +8; br x16; .quad target) */
     #define EMIT_GW(sym_off, dst_var) do { \
+        if (cur + 16 > GATEWAY_MAX) { \
+            ilog(logf, "Gateway overflow in EMIT_GW: %zu + 16 > %u", cur, GATEWAY_MAX); \
+            return false; \
+        } \
         uint64_t _at = cur; cur += 16; \
         put_u32(out->gateways, _at, 0x58000050u); \
         put_u32(out->gateways, _at + 4, 0xd61f0200u); \
@@ -285,6 +289,20 @@ static bool build_gateways(VesperKaihenCtx* kh, uint64_t fs_base, uint64_t rt_ad
     uint64_t replay_fn(uint64_t off) {
         uint8_t orig[16];
         if (R_FAILED(vesper_fs_read(kh, fs_base + off, orig, 16))) return 0;
+        size_t need = 4; /* bti c */
+        for (int i = 0; i < 4; i++) {
+            uint32_t w = get_u32(orig, i * 4);
+            bool is_br = ((w & 0x7e000000u) == 0x36000000u) ||
+                         ((w & 0x7e000000u) == 0x34000000u) ||
+                         ((w & 0xff000010u) == 0x54000000u);
+            need += is_br ? 8 : 4;
+        }
+        need += 4; /* tail branch */
+        if ((size_t)align_up(cur + need, 16) > GATEWAY_MAX) {
+            ilog(logf, "Gateway overflow in replay_fn(0x%llx): %zu > %u",
+                 (unsigned long long)off, (size_t)align_up(cur + need, 16), GATEWAY_MAX);
+            return 0;
+        }
         uint64_t at = cur;
         put_u32(out->gateways, cur, 0xd503245fu); cur += 4; /* bti c */
         for (int i = 0; i < 4; i++) {
@@ -308,11 +326,11 @@ static bool build_gateways(VesperKaihenCtx* kh, uint64_t fs_base, uint64_t rt_ad
         return CAVE_MAIN + at;
     }
 
-    out->orig_open  = replay_fn(0x1045b0ULL);
-    out->orig_dir   = replay_fn(0x1048c0ULL);
-    out->orig_type  = replay_fn(0x1042e0ULL);
-    out->orig_mount = replay_fn(0xefa00ULL);
-    out->orig_size  = replay_fn(0x107600ULL);
+    out->orig_open  = replay_fn(0x1045b0ULL); if (!out->orig_open)  return false;
+    out->orig_dir   = replay_fn(0x1048c0ULL); if (!out->orig_dir)   return false;
+    out->orig_type  = replay_fn(0x1042e0ULL); if (!out->orig_type)  return false;
+    out->orig_mount = replay_fn(0xefa00ULL);  if (!out->orig_mount) return false;
+    out->orig_size  = replay_fn(0x107600ULL); if (!out->orig_size)  return false;
 
     static const uint64_t SDK_OFFS[8] = {
         0x104ef0ULL, 0x105480ULL, 0x104e10ULL, 0x103390ULL,
@@ -328,6 +346,7 @@ static bool build_gateways(VesperKaihenCtx* kh, uint64_t fs_base, uint64_t rt_ad
     for (int i = 0; i < 8; i++) {
         EMIT_GW(SDK_SYMS[i], gw_sdk[i]);
         out->orig_sdk[i] = replay_fn(SDK_OFFS[i]);
+        if (!out->orig_sdk[i]) return false;
     }
 
     static const uint64_t LAZY_OFFS[3] = {0xedb60ULL, 0xedbe0ULL, 0xedc60ULL};
@@ -340,6 +359,7 @@ static bool build_gateways(VesperKaihenCtx* kh, uint64_t fs_base, uint64_t rt_ad
     for (int i = 0; i < 3; i++) {
         EMIT_GW(LAZY_SYMS[i], gw_lazy[i]);
         out->orig_lazy[i] = replay_fn(LAZY_OFFS[i]);
+        if (!out->orig_lazy[i]) return false;
     }
 
     if (cur > GATEWAY_MAX) {
@@ -350,6 +370,7 @@ static bool build_gateways(VesperKaihenCtx* kh, uint64_t fs_base, uint64_t rt_ad
 
     /* Helper: register 16-byte hook */
     #define ADD_HOOK(off, dst) do { \
+        if (out->hook_count >= (sizeof(out->hooks) / sizeof(out->hooks[0]))) return false; \
         FsHook* _h = &out->hooks[out->hook_count++]; \
         _h->offset = (off); \
         if (R_FAILED(vesper_fs_read(kh, fs_base + (off), _h->orig, 16))) return false; \

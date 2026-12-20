@@ -2,6 +2,7 @@
 /* Native kaiHEN 20261128+ Built-in LayeredFS Backend (Zero-Copy Atomic Rename Hot-Swap) */
 #include "kaihen_lfs.h"
 #include "standin_data.h"
+#include "../standin/standin_abi.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -21,53 +22,7 @@
 #define VESPER_STANDIN_OVR  "sdmc:/vesper/standin.nso"
 #define VESPER_SD_SAVES_REL "/vesper/sd_saves"
 #define VESPER_SD_SAVES_MNT "sdmc:/vesper/sd_saves"
-
-/* Binary patchable structs inside embedded standin NSO (.data segment, uncompressed) */
-typedef struct {
-    char magic[16];     /* "NX2STANDIN-SAV1" */
-    char dir[0x200];    /* SD path starting with '/' (no sdmc: prefix) */
-    uint64_t title;     /* Running Host application ID (or 0) */
-} StandinSaveBlob;
-
-#define STANDIN_AOC_MAX 8
-typedef struct {
-    char magic[16];     /* "NX2STANDIN-AOC1" */
-    uint32_t active;
-    uint32_t count;
-    struct {
-        uint32_t index;
-        char path[128];
-    } entries[STANDIN_AOC_MAX];
-    char p0_romfs[128];
-} StandinAocBlob;
-
-typedef struct {
-    char magic[16];     /* "NX2STANDIN-DBG1" */
-    uint32_t debug_log;
-    uint32_t reserved;
-    char log_path[128];
-} StandinDebugBlob;
-
-#define STANDIN_HST_FLAG_HAS_UID     (1u << 0)
-#define STANDIN_HST_FLAG_AUTO_LOGO   (1u << 1)
-#define STANDIN_HST_FLAG_SPOOF_LANG  (1u << 2)
-#define STANDIN_HST_FLAG_NO_VIDCAP   (1u << 3)
-#define STANDIN_HST_FLAG_VIRT_NACP   (1u << 4)
-#define STANDIN_HST_FLAG_HEN_SM      (1u << 5)
-
-typedef struct {
-    char magic[16];     /* "NX2STANDIN-HST1" */
-    uint32_t active;
-    uint32_t flags;
-    uint64_t host_tid;
-    uint64_t target_tid;
-    uint64_t uid_lo;
-    uint64_t uid_hi;
-    uint64_t desired_lang_code;
-    uint32_t virtual_save_mb;
-    uint32_t virtual_cache_mb;
-} StandinHostBlob;
-_Static_assert(sizeof(StandinHostBlob) == 72, "StandinHostBlob layout mismatch");
+#define VESPER_FS_MAX_DEPTH 32
 
 static bool path_exists(const char* p) {
     struct stat st;
@@ -80,8 +35,10 @@ static bool dir_exists(const char* p) {
 }
 
 static void mkdir_p(const char* path) {
+    if (!path || !path[0]) return;
     char tmp[320];
-    snprintf(tmp, sizeof(tmp), "%s", path);
+    int n = snprintf(tmp, sizeof(tmp), "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) return;
     char* start = strstr(tmp, ":/");
     char* p = start ? (start + 2) : (tmp + 1);
     while (*p == '/') p++;
@@ -95,7 +52,8 @@ static void mkdir_p(const char* path) {
     if (!dir_exists(tmp)) mkdir(tmp, 0777);
 }
 
-static void rm_rf_small(const char* path) {
+static void rm_rf_small_depth(const char* path, int depth) {
+    if (!path || !path[0] || depth >= VESPER_FS_MAX_DEPTH) return;
     struct stat st;
     if (stat(path, &st) != 0) return;
     if (!S_ISDIR(st.st_mode)) {
@@ -108,12 +66,17 @@ static void rm_rf_small(const char* path) {
         while ((ent = readdir(d)) != NULL) {
             if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
             char sub[384];
-            snprintf(sub, sizeof(sub), "%s/%s", path, ent->d_name);
-            rm_rf_small(sub);
+            int n = snprintf(sub, sizeof(sub), "%s/%s", path, ent->d_name);
+            if (n <= 0 || (size_t)n >= sizeof(sub)) continue;
+            rm_rf_small_depth(sub, depth + 1);
         }
         closedir(d);
     }
     rmdir(path);
+}
+
+static void rm_rf_small(const char* path) {
+    rm_rf_small_depth(path, 0);
 }
 
 static bool copy_small_file(const char* src, const char* dst) {
@@ -196,16 +159,6 @@ static bool read_cfg(const char* cfg_file, char* out_src, size_t src_len, char* 
     return (out_src && out_src[0] != '\0');
 }
 
-static bool has_any_staged_payload(const char* content_dir) {
-    static const char* ITEMS[] = {"exefs", "exefs.nsp", "romfs.bin", "romfs", "romfs_p0.bin"};
-    for (size_t i = 0; i < sizeof(ITEMS) / sizeof(ITEMS[0]); i++) {
-        char p[340];
-        snprintf(p, sizeof(p), "%s/%s", content_dir, ITEMS[i]);
-        if (path_exists(p)) return true;
-    }
-    return false;
-}
-
 static bool ends_with_ci_local(const char* s, const char* suf) {
     size_t sl = strlen(s), fl = strlen(suf);
     if (fl > sl) return false;
@@ -213,6 +166,48 @@ static bool ends_with_ci_local(const char* s, const char* suf) {
         if (tolower((unsigned char)s[sl - fl + i]) != tolower((unsigned char)suf[i])) return false;
     }
     return true;
+}
+
+static bool is_valid_modloader_src_dir(const char* p) {
+    static const char PREFIX[] = "sdmc:/ns2jb-modloader/";
+    if (!p || strncmp(p, PREFIX, sizeof(PREFIX) - 1) != 0) return false;
+    const char* rest = p + (sizeof(PREFIX) - 1);
+    if (!rest[0]) return false;
+    const char* seg = rest;
+    while (*seg) {
+        const char* sl = strchr(seg, '/');
+        size_t len = sl ? (size_t)(sl - seg) : strlen(seg);
+        if ((len == 2 && seg[0] == '.' && seg[1] == '.') ||
+            (len == 1 && seg[0] == '.')) {
+            return false;
+        }
+        if (!sl) break;
+        seg = sl + 1;
+    }
+    return true;
+}
+
+static bool has_any_staged_payload(const char* content_dir) {
+    static const char* ITEMS[] = {"exefs", "exefs.nsp", "romfs.bin", "romfs", "romfs_p0.bin"};
+    for (size_t i = 0; i < sizeof(ITEMS) / sizeof(ITEMS[0]); i++) {
+        char p[340];
+        int n = snprintf(p, sizeof(p), "%s/%s", content_dir, ITEMS[i]);
+        if (n > 0 && (size_t)n < sizeof(p) && path_exists(p)) return true;
+    }
+    DIR* d = opendir(content_dir);
+    if (d) {
+        struct dirent* ent;
+        bool found_aoc = false;
+        while ((ent = readdir(d)) != NULL) {
+            if (strncmp(ent->d_name, "aoc_", 4) == 0 && ends_with_ci_local(ent->d_name, ".romfs.bin")) {
+                found_aoc = true;
+                break;
+            }
+        }
+        closedir(d);
+        if (found_aoc) return true;
+    }
+    return false;
 }
 
 static bool exefs_is_64bit_eligible(const char* exefs_dir, bool is_switch1) {
@@ -260,6 +255,7 @@ static uint8_t* find_blob_magic(uint8_t* buf, size_t len, const char* magic, siz
 }
 
 static void sanitize_save_slug(const char* src, char* dst, size_t dst_len) {
+    if (!dst || dst_len == 0) return;
     size_t out = 0;
     if (src) {
         for (const unsigned char* p = (const unsigned char*)src; *p && out + 1 < dst_len; p++) {
@@ -270,10 +266,9 @@ static void sanitize_save_slug(const char* src, char* dst, size_t dst_len) {
             }
         }
     }
-    if (out == 0 && dst_len > 5) {
+    dst[out] = '\0';
+    if (out == 0 || strcmp(dst, ".") == 0 || strcmp(dst, "..") == 0) {
         snprintf(dst, dst_len, "game");
-    } else {
-        dst[out] = '\0';
     }
 }
 
@@ -447,44 +442,64 @@ static bool inject_standin_module(const char* fid, uint64_t host_tid,
     return ok;
 }
 
-bool vesper_kaihen_lfs_find_staged(const char* src_mount_dir, char* out_staged_dir, size_t out_len, char out_host_tid[17]) {
-    if (out_host_tid) out_host_tid[0] = '\0';
-    if (!src_mount_dir || !src_mount_dir[0]) return false;
+void vesper_kaihen_lfs_load_staged_cache(VesperLfsStagedCache* cache) {
+    if (!cache) return;
+    memset(cache, 0, sizeof(*cache));
     DIR* d = opendir(VESPER_CFG_DIR);
-    if (!d) return false;
+    if (!d) return;
     struct dirent* ent;
-    bool found = false;
-    while ((ent = readdir(d)) != NULL) {
+    while ((ent = readdir(d)) != NULL && cache->count < VESPER_MAX_STAGED_ENTRIES) {
         if (strncmp(ent->d_name, "kaihen_lfs_", 11) != 0) continue;
         size_t nl = strlen(ent->d_name);
         if (nl != 11 + 16 + 4 || strcmp(ent->d_name + 11 + 16, ".cfg") != 0) continue;
         char full[320];
         snprintf(full, sizeof(full), "%s/%s", VESPER_CFG_DIR, ent->d_name);
         char src[VESPER_MAX_PATH] = {0};
-        if (read_cfg(full, src, sizeof(src), NULL, 0) && strcmp(src, src_mount_dir) == 0) {
-            char tid[17];
-            memcpy(tid, ent->d_name + 11, 16);
-            tid[16] = '\0';
-            for (int k = 0; k < 16; k++) tid[k] = (char)tolower((unsigned char)tid[k]);
-            char content_dir[320];
-            snprintf(content_dir, sizeof(content_dir), "%s/%s", KAIHEN_CONTENTS, tid);
-            if (!has_any_staged_payload(content_dir)) {
-                /* Stale/orphaned cfg (files already moved back or removed) — auto-clean! */
-                unlink(full);
-                continue;
-            }
-            if (out_staged_dir && out_len) {
-                snprintf(out_staged_dir, out_len, "%s", content_dir);
-            }
-            if (out_host_tid) {
-                memcpy(out_host_tid, tid, 17);
-            }
-            found = true;
-            break;
+        if (!read_cfg(full, src, sizeof(src), NULL, 0)) continue;
+
+        char tid[17];
+        memcpy(tid, ent->d_name + 11, 16);
+        tid[16] = '\0';
+        for (int k = 0; k < 16; k++) tid[k] = (char)tolower((unsigned char)tid[k]);
+        char content_dir[VESPER_MAX_PATH];
+        snprintf(content_dir, sizeof(content_dir), "%s/%s", KAIHEN_CONTENTS, tid);
+        if (!has_any_staged_payload(content_dir)) {
+            /* Stale/orphaned cfg (files already moved back or removed) — auto-clean! */
+            unlink(full);
+            continue;
         }
+        VesperLfsStagedEntry* e = &cache->entries[cache->count++];
+        memcpy(e->host_tid, tid, 17);
+        snprintf(e->src_dir, sizeof(e->src_dir), "%s", src);
+        snprintf(e->content_dir, sizeof(e->content_dir), "%s", content_dir);
     }
     closedir(d);
-    return found;
+}
+
+bool vesper_kaihen_lfs_lookup_staged(const VesperLfsStagedCache* cache,
+                                     const char* src_mount_dir,
+                                     char* out_staged_dir, size_t out_len,
+                                     char out_host_tid[17]) {
+    if (out_host_tid) out_host_tid[0] = '\0';
+    if (!cache || !src_mount_dir || !src_mount_dir[0]) return false;
+    for (size_t i = 0; i < cache->count; i++) {
+        if (strcmp(cache->entries[i].src_dir, src_mount_dir) == 0) {
+            if (out_staged_dir && out_len) {
+                snprintf(out_staged_dir, out_len, "%s", cache->entries[i].content_dir);
+            }
+            if (out_host_tid) {
+                memcpy(out_host_tid, cache->entries[i].host_tid, 17);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool vesper_kaihen_lfs_find_staged(const char* src_mount_dir, char* out_staged_dir, size_t out_len, char out_host_tid[17]) {
+    VesperLfsStagedCache cache;
+    vesper_kaihen_lfs_load_staged_cache(&cache);
+    return vesper_kaihen_lfs_lookup_staged(&cache, src_mount_dir, out_staged_dir, out_len, out_host_tid);
 }
 
 bool vesper_kaihen_lfs_has_any_active(char* out_name, size_t out_name_len) {
@@ -501,6 +516,16 @@ bool vesper_kaihen_lfs_has_any_active(char* out_name, size_t out_name_len) {
         snprintf(full, sizeof(full), "%s/%s", VESPER_CFG_DIR, ent->d_name);
         char src[VESPER_MAX_PATH] = {0}, name[VESPER_MAX_NAME] = {0};
         if (read_cfg(full, src, sizeof(src), name, sizeof(name))) {
+            char tid[17];
+            memcpy(tid, ent->d_name + 11, 16);
+            tid[16] = '\0';
+            for (int k = 0; k < 16; k++) tid[k] = (char)tolower((unsigned char)tid[k]);
+            char content_dir[320];
+            snprintf(content_dir, sizeof(content_dir), "%s/%s", KAIHEN_CONTENTS, tid);
+            if (!has_any_staged_payload(content_dir)) {
+                unlink(full);
+                continue;
+            }
             if (out_name && out_name_len) snprintf(out_name, out_name_len, "%s", name);
             found = true;
             break;
@@ -545,6 +570,15 @@ static void sync_vesper_kaihen_patches(const char* folder_id, const VesperProfil
     }
 }
 
+/* Strictly matches ^subsdk[0-9](\.stub)?$ so a tampered .vesper_stubs file can never delete arbitrary files. */
+static bool is_valid_stub_entry(const char* s) {
+    if (!s) return false;
+    if (strncmp(s, "subsdk", 6) != 0) return false;
+    if (s[6] < '0' || s[6] > '9') return false;
+    if (s[7] == '\0') return true;
+    return strcmp(s + 7, ".stub") == 0;
+}
+
 static void remove_generated_stubs(const char* folder_id, const char* exefs_dir) {
     /* Clean both new location (sdmc:/vesper/kaihen_lfs_<TID>.stubs) and legacy exefs/.vesper_stubs */
     char list_paths[2][340];
@@ -557,10 +591,10 @@ static void remove_generated_stubs(const char* folder_id, const char* exefs_dir)
         while (fgets(line, sizeof(line), f)) {
             size_t n = strlen(line);
             while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
-            if (!line[0]) continue;
+            if (!is_valid_stub_entry(line)) continue;
             char sp[360];
-            snprintf(sp, sizeof(sp), "%s/%s", exefs_dir, line);
-            unlink(sp);
+            int sn = snprintf(sp, sizeof(sp), "%s/%s", exefs_dir, line);
+            if (sn > 0 && (size_t)sn < sizeof(sp)) unlink(sp);
         }
         fclose(f);
         unlink(list_paths[p]);
@@ -599,7 +633,12 @@ static void create_missing_stubs(const char* folder_id, const char* exefs_dir, c
     if (lf) fclose(lf);
 }
 
-static bool move_path_safe(const char* src, const char* dst, bool overwrite_ok, char* err_buf, size_t err_len) {
+static bool move_path_safe_depth(const char* src, const char* dst, bool overwrite_ok,
+                                 int depth, char* err_buf, size_t err_len) {
+    if (depth >= VESPER_FS_MAX_DEPTH) {
+        if (err_buf && err_len) snprintf(err_buf, err_len, "Directory nesting too deep.");
+        return false;
+    }
     if (!path_exists(src)) return true;
     if (!path_exists(dst)) {
         if (rename(src, dst) == 0) return true;
@@ -624,15 +663,20 @@ static bool move_path_safe(const char* src, const char* dst, bool overwrite_ok, 
         while ((ent = readdir(d)) != NULL) {
             if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
             char cs[384], cd[384];
-            snprintf(cs, sizeof(cs), "%s/%s", src, ent->d_name);
-            snprintf(cd, sizeof(cd), "%s/%s", dst, ent->d_name);
+            int sn = snprintf(cs, sizeof(cs), "%s/%s", src, ent->d_name);
+            int dn = snprintf(cd, sizeof(cd), "%s/%s", dst, ent->d_name);
+            if (sn <= 0 || (size_t)sn >= sizeof(cs) || dn <= 0 || (size_t)dn >= sizeof(cd)) {
+                if (err_buf && err_len) snprintf(err_buf, err_len, "Path too long moving %s", ent->d_name);
+                ok = false;
+                break;
+            }
             if (overwrite_ok && ends_with_ci_local(ent->d_name, ".stub")) {
                 unlink(cs);
                 continue;
             }
             if (path_exists(cd)) {
                 if (dir_exists(cs) && dir_exists(cd)) {
-                    if (!move_path_safe(cs, cd, overwrite_ok, err_buf, err_len)) { ok = false; break; }
+                    if (!move_path_safe_depth(cs, cd, overwrite_ok, depth + 1, err_buf, err_len)) { ok = false; break; }
                     continue;
                 }
                 if (overwrite_ok) {
@@ -664,16 +708,32 @@ static bool move_path_safe(const char* src, const char* dst, bool overwrite_ok, 
     return false;
 }
 
+static bool move_path_safe(const char* src, const char* dst, bool overwrite_ok, char* err_buf, size_t err_len) {
+    return move_path_safe_depth(src, dst, overwrite_ok, 0, err_buf, err_len);
+}
+
 static bool move_items(const char* src_dir, const char* dst_dir, bool overwrite_ok, char* err_buf, size_t err_len) {
     static const char* ITEMS[] = {"exefs", "exefs.nsp", "romfs.bin", "romfs", "romfs_p0.bin"};
+    char moved_names[24][64];
+    size_t moved_count = 0;
+
     for (size_t i = 0; i < sizeof(ITEMS) / sizeof(ITEMS[0]); i++) {
         char s[340], d[340];
         snprintf(s, sizeof(s), "%s/%s", src_dir, ITEMS[i]);
         snprintf(d, sizeof(d), "%s/%s", dst_dir, ITEMS[i]);
         if (!path_exists(s)) continue;
         if (!move_path_safe(s, d, overwrite_ok, err_buf, err_len)) {
+            if (!overwrite_ok) {
+                for (size_t r = moved_count; r-- > 0; ) {
+                    char rs[340], rd[340];
+                    snprintf(rs, sizeof(rs), "%s/%s", dst_dir, moved_names[r]);
+                    snprintf(rd, sizeof(rd), "%s/%s", src_dir, moved_names[r]);
+                    move_path_safe(rs, rd, true, NULL, 0);
+                }
+            }
             return false;
         }
+        if (moved_count < 24) snprintf(moved_names[moved_count++], 64, "%s", ITEMS[i]);
     }
     /* Also move any bundled aoc_*.romfs.bin Upgrade Pack / DLC images */
     DIR* dir = opendir(src_dir);
@@ -692,11 +752,38 @@ static bool move_items(const char* src_dir, const char* dst_dir, bool overwrite_
             snprintf(s, sizeof(s), "%s/%s", src_dir, aoc_names[i]);
             snprintf(d, sizeof(d), "%s/%s", dst_dir, aoc_names[i]);
             if (!move_path_safe(s, d, overwrite_ok, err_buf, err_len)) {
+                if (!overwrite_ok) {
+                    for (size_t r = moved_count; r-- > 0; ) {
+                        char rs[340], rd[340];
+                        snprintf(rs, sizeof(rs), "%s/%s", dst_dir, moved_names[r]);
+                        snprintf(rd, sizeof(rd), "%s/%s", src_dir, moved_names[r]);
+                        move_path_safe(rs, rd, true, NULL, 0);
+                    }
+                }
                 return false;
             }
+            if (moved_count < 24) snprintf(moved_names[moved_count++], 64, "%s", aoc_names[i]);
         }
     }
     return true;
+}
+
+/* Official kaiHEN 20261201+ native full-RomFS replacement flag:
+ * An empty romfs.replace beside romfs.bin tells stock kaiHEN to replace the whole RomFS
+ * directly (<1ms, unlimited files/GB, zero 6 MiB/10s composer limit!) for full-game profiles. */
+static void sync_romfs_replace_flag(const char* content_dir, const char* exefs_dir) {
+    char romfs_bin_p[340], romfs_dir_p[340], main_p[360], nsp_p[340], replace_p[340];
+    snprintf(romfs_bin_p, sizeof(romfs_bin_p), "%s/romfs.bin", content_dir);
+    snprintf(romfs_dir_p, sizeof(romfs_dir_p), "%s/romfs", content_dir);
+    snprintf(main_p, sizeof(main_p), "%s/main", exefs_dir);
+    snprintf(nsp_p, sizeof(nsp_p), "%s/exefs.nsp", content_dir);
+    snprintf(replace_p, sizeof(replace_p), "%s/romfs.replace", content_dir);
+    if (path_exists(romfs_bin_p) && !dir_exists(romfs_dir_p) && (path_exists(main_p) || path_exists(nsp_p))) {
+        FILE* rf = fopen(replace_p, "wb");
+        if (rf) fclose(rf);
+    } else {
+        unlink(replace_p);
+    }
 }
 
 bool vesper_kaihen_lfs_deactivate(uint64_t host_tid, char* err_buf, size_t err_len) {
@@ -708,6 +795,10 @@ bool vesper_kaihen_lfs_deactivate(uint64_t host_tid, char* err_buf, size_t err_l
     cfg_path_for(fid, cfg, sizeof(cfg));
     if (!read_cfg(cfg, src_dir, sizeof(src_dir), NULL, 0)) {
         return true; /* nothing staged by KaiVesper for this Host */
+    }
+    if (!is_valid_modloader_src_dir(src_dir)) {
+        if (err_buf && err_len) snprintf(err_buf, err_len, "Refused unsafe src_dir in kaihen_lfs cfg.");
+        return false;
     }
 
     char content_dir[320], exefs_dir[340], replace_flag[340];
@@ -756,8 +847,8 @@ bool vesper_kaihen_lfs_activate(uint64_t host_tid, const VesperProfile* prof,
                                 char* err_buf, size_t err_len) {
     if (out_was_swap) *out_was_swap = false;
     if (out_standin_injected) *out_standin_injected = false;
-    if (!prof || host_tid == 0) {
-        if (err_buf && err_len) snprintf(err_buf, err_len, "Invalid host or profile.");
+    if (!prof || host_tid == 0 || !is_valid_modloader_src_dir(prof->dir_mount)) {
+        if (err_buf && err_len) snprintf(err_buf, err_len, "Invalid host or profile path.");
         return false;
     }
 
@@ -772,7 +863,7 @@ bool vesper_kaihen_lfs_activate(uint64_t host_tid, const VesperProfile* prof,
     snprintf(exefs_dir, sizeof(exefs_dir), "%s/exefs", content_dir);
 
     if (read_cfg(cfg, prev_src, sizeof(prev_src), NULL, 0) && strcmp(prev_src, prof->dir_mount) == 0) {
-        /* Already staged on this exact Host — resync IPS patches + Stand-in module in place */
+        /* Already staged on this exact Host — resync Stand-in, romfs.replace & IPS patches in place */
         if (dir_exists(exefs_dir)) {
             remove_generated_stubs(fid, exefs_dir);
             char slot[16] = {0};
@@ -780,6 +871,7 @@ bool vesper_kaihen_lfs_activate(uint64_t host_tid, const VesperProfile* prof,
             if (out_standin_injected) *out_standin_injected = inj;
             create_missing_stubs(fid, exefs_dir, slot);
         }
+        sync_romfs_replace_flag(content_dir, exefs_dir);
         sync_vesper_kaihen_patches(fid, prof);
         if (out_was_swap) *out_was_swap = true;
         return true;
@@ -806,31 +898,28 @@ bool vesper_kaihen_lfs_activate(uint64_t host_tid, const VesperProfile* prof,
         create_missing_stubs(fid, exefs_dir, slot);
     }
 
-    /* Official kaiHEN 20261201+ native full-RomFS replacement flag:
-     * An empty romfs.replace beside romfs.bin tells stock kaiHEN to replace the whole RomFS
-     * directly (<1ms, unlimited files/GB, zero 6 MiB/10s composer limit!) for full-game profiles. */
-    char romfs_bin_p[340], romfs_dir_p[340], main_p[360], nsp_p[340], replace_p[340];
-    snprintf(romfs_bin_p, sizeof(romfs_bin_p), "%s/romfs.bin", content_dir);
-    snprintf(romfs_dir_p, sizeof(romfs_dir_p), "%s/romfs", content_dir);
-    snprintf(main_p, sizeof(main_p), "%s/main", exefs_dir);
-    snprintf(nsp_p, sizeof(nsp_p), "%s/exefs.nsp", content_dir);
-    snprintf(replace_p, sizeof(replace_p), "%s/romfs.replace", content_dir);
-    if (path_exists(romfs_bin_p) && !dir_exists(romfs_dir_p) && (path_exists(main_p) || path_exists(nsp_p))) {
-        FILE* rf = fopen(replace_p, "wb");
-        if (rf) fclose(rf);
-    } else {
-        unlink(replace_p);
-    }
-
+    sync_romfs_replace_flag(content_dir, exefs_dir);
     sync_vesper_kaihen_patches(fid, prof);
 
     FILE* f = fopen(cfg, "w");
-    if (!f) {
-        if (err_buf && err_len) snprintf(err_buf, err_len, "Could not save kaiHEN LFS state file.");
+    bool cfg_ok = false;
+    if (f) {
+        cfg_ok = (fprintf(f, "src_dir=%s\nname=%s\n", prof->dir_mount, prof->name) > 0) &&
+                 (fflush(f) == 0);
+        if (fclose(f) != 0) cfg_ok = false;
+    }
+    if (!cfg_ok) {
+        /* Roll back staged payload so no game files are orphaned in /kaihen/contents/<fid>/ */
+        unlink(cfg);
+        char replace_p[340];
+        snprintf(replace_p, sizeof(replace_p), "%s/romfs.replace", content_dir);
+        unlink(replace_p);
+        remove_generated_stubs(fid, exefs_dir);
+        clean_vesper_kaihen_patches(fid);
+        move_items(content_dir, prof->dir_mount, true, NULL, 0);
+        if (err_buf && err_len) snprintf(err_buf, err_len, "Could not save kaiHEN LFS state file (rolled back).");
         return false;
     }
-    fprintf(f, "src_dir=%s\nname=%s\n", prof->dir_mount, prof->name);
-    fclose(f);
     return true;
 }
 

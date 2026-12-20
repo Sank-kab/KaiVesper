@@ -28,6 +28,7 @@
 // SM gives it.
 #include <switch.h>
 #include <kaihen.h>
+#include "../standin_abi.h"
 
 /// rtld keeps its record of this module here; MOD0 points at it.
 __attribute__((visibility("hidden"), aligned(16))) u8 kaihenModuleObject[0x400];
@@ -73,39 +74,28 @@ extern void standinEntry1F(void);
 extern void standinEntry2C(void);
 extern void standinEntryBrk(void);
 extern u32 standinTrampolines[];
-#define MAX_SITES 128
+#define MAX_SITES 256
+#define STANDIN_HOOK_FRAME_SIZE 0xc0u  /* Must match sub/add sp in hooks.s */
 
 /// Optional runtime diagnostics configuration, patched in the uncompressed
 /// data segment by KaiVesper when "Stand-in Debug Log" is enabled.
-__attribute__((used, visibility("hidden"))) volatile struct {
-    char magic[16];
-    u32 debug_log;     /* 0 = fatal install() fail only, 1 = full SM 0x1015 + IPC trace */
-    u32 reserved;
-    char log_path[128];
-} standinDebug = {"NX2STANDIN-DBG1", 0, 0, "/vesper/standin.log"};
+__attribute__((used, visibility("hidden"))) volatile StandinDebugBlob standinDebug = {
+    STANDIN_DEBUG_MAGIC, 0, 0, "/vesper/standin.log"
+};
 
-#define HST_FLAG_HAS_UID     (1u << 0)
-#define HST_FLAG_AUTO_LOGO   (1u << 1)
-#define HST_FLAG_SPOOF_LANG  (1u << 2)
-#define HST_FLAG_NO_VIDCAP   (1u << 3)
-#define HST_FLAG_VIRT_NACP   (1u << 4)
-#define HST_FLAG_HEN_SM      (1u << 5)
+#define HST_FLAG_HAS_UID     STANDIN_HST_FLAG_HAS_UID
+#define HST_FLAG_AUTO_LOGO   STANDIN_HST_FLAG_AUTO_LOGO
+#define HST_FLAG_SPOOF_LANG  STANDIN_HST_FLAG_SPOOF_LANG
+#define HST_FLAG_NO_VIDCAP   STANDIN_HST_FLAG_NO_VIDCAP
+#define HST_FLAG_VIRT_NACP   STANDIN_HST_FLAG_VIRT_NACP
+#define HST_FLAG_HEN_SM      STANDIN_HST_FLAG_HEN_SM
 
 /// Runtime Host/Target profile patched by KaiVesper so weak/mismatched Hosts
 /// (0 MB saves, StartupUserAccount=0, JP-only, manual logo, VideoCapture=0)
 /// can boot target games cleanly.
-__attribute__((used, visibility("hidden"))) volatile struct {
-    char magic[16];
-    u32 active;
-    u32 flags;
-    u64 host_tid;
-    u64 target_tid;
-    u64 uid_lo;
-    u64 uid_hi;
-    u64 desired_lang_code;
-    u32 virtual_save_mb;
-    u32 virtual_cache_mb;
-} standinHost = {"NX2STANDIN-HST1", 0, HST_FLAG_HEN_SM, 0, 0, 0, 0, 0, 64, 64};
+__attribute__((used, visibility("hidden"))) volatile StandinHostBlob standinHost = {
+    STANDIN_HOST_MAGIC, 0, STANDIN_HST_FLAG_HEN_SM, 0, 0, 0, 0, 0, 64, 64
+};
 
 static Handle hen_sm_handle = INVALID_HANDLE;
 static u64 allowed_cpu_mask;
@@ -129,12 +119,24 @@ typedef struct {
 static u64 sdk_mod_base;
 static const Elf64SymLocal* sdk_symtab;
 static const char* sdk_strtab;
+static const u32* sdk_hashtab;
 static u32 sdk_sym_count;
 static int sdk_lookup_inited;
 
 static int strEqFull(const char* a, const char* b) {
     while (*a && *a == *b) { a++; b++; }
     return *a == *b;
+}
+
+static u32 elfSysvHash(const char* name) {
+    u32 h = 0;
+    for (const u8* p = (const u8*)name; *p; p++) {
+        h = (h << 4) + *p;
+        const u32 g = h & 0xF0000000u;
+        if (g) h ^= g >> 24;
+        h &= ~g;
+    }
+    return h;
 }
 
 static void sdkInitLookupOnce(void) {
@@ -179,15 +181,28 @@ static void sdkInitLookupOnce(void) {
     }
     if (!sym_off || !str_off) return;
     u32 nsyms = 0;
+    const u32* valid_htab = 0;
     if (hash_off) {
-        const u32* htab = (const u32*)(uintptr_t)(base + hash_off);
-        nsyms = htab[1];
+        const u64 hash_addr = base + hash_off;
+        MemoryInfo hmi = {0};
+        if (R_SUCCEEDED(svcQueryMemory(&hmi, &pg, hash_addr)) && (hmi.perm & Perm_R) &&
+            hash_addr + 8 <= hmi.addr + hmi.size) {
+            const u32* htab = (const u32*)(uintptr_t)hash_addr;
+            const u32 nbucket = htab[0];
+            const u32 nchain = htab[1];
+            nsyms = nchain;
+            if (nbucket > 0 && nbucket <= 0x100000u && nchain > 0 && nchain <= 0x100000u &&
+                hash_addr + (2ull + (u64)nbucket + (u64)nchain) * 4ull <= hmi.addr + hmi.size) {
+                valid_htab = htab;
+            }
+        }
     } else if (str_off > sym_off) {
         nsyms = (u32)((str_off - sym_off) / sizeof(Elf64SymLocal));
     }
     if (!nsyms || nsyms > 0x100000u) return;
     sdk_mod_base = base;
     sdk_strtab = (const char*)(uintptr_t)(base + str_off);
+    sdk_hashtab = valid_htab;
     sdk_sym_count = nsyms;
     __atomic_store_n(&sdk_symtab, (const Elf64SymLocal*)(uintptr_t)(base + sym_off), __ATOMIC_RELEASE);
 }
@@ -196,6 +211,22 @@ static void* sdkFindSym(const char* want) {
     if (!__atomic_load_n(&sdk_symtab, __ATOMIC_ACQUIRE)) sdkInitLookupOnce();
     const Elf64SymLocal* syms = __atomic_load_n(&sdk_symtab, __ATOMIC_ACQUIRE);
     if (!syms || !sdk_strtab || !sdk_sym_count) return 0;
+    const u32* htab = sdk_hashtab;
+    if (htab) {
+        const u32 nbucket = htab[0];
+        const u32 nchain = htab[1];
+        const u32* buckets = htab + 2;
+        const u32* chains = buckets + nbucket;
+        u32 idx = buckets[elfSysvHash(want) % nbucket];
+        for (u32 steps = 0; idx != 0 && idx < nchain && idx < sdk_sym_count && steps < nchain; steps++) {
+            if (syms[idx].st_shndx != 0 && syms[idx].st_value &&
+                strEqFull(sdk_strtab + syms[idx].st_name, want)) {
+                return (void*)(uintptr_t)(sdk_mod_base + syms[idx].st_value);
+            }
+            idx = chains[idx];
+        }
+        return 0;
+    }
     for (u32 i = 1; i < sdk_sym_count; i++) {
         if (syms[i].st_shndx == 0 || !syms[i].st_value) continue;
         if (strEqFull(sdk_strtab + syms[i].st_name, want)) {
@@ -205,6 +236,19 @@ static void* sdkFindSym(const char* want) {
     return 0;
 }
 
+typedef u32 (*OpenUserFn)(void*, const u64*);
+static OpenUserFn getOpenUserFn(void) {
+    static OpenUserFn fn_cache;
+    static u8 resolved;
+    OpenUserFn fn = __atomic_load_n(&fn_cache, __ATOMIC_ACQUIRE);
+    if (!fn && !__atomic_load_n(&resolved, __ATOMIC_ACQUIRE)) {
+        fn = (OpenUserFn)sdkFindSym("_ZN2nn7account8OpenUserEPNS0_10UserHandleERKNS0_3UidE");
+        __atomic_store_n(&fn_cache, fn, __ATOMIC_RELEASE);
+        __atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+    }
+    return fn;
+}
+
 /* Safe rtld interposition wrappers:
  * - On normal Hosts (ldr:ro present): transparent passthrough to exefs/sdk.
  * - On zero-ldr:ro Hosts (!patched): graceful weak-Host fallback without SVC hooks. */
@@ -212,8 +256,14 @@ __attribute__((visibility("default"), used, section(".text.rtld_wrap")))
 u32 _ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE(const void* uid) {
     typedef u32 (*Fn)(const void*);
     static Fn real_fn;
-    if (!real_fn) real_fn = (Fn)sdkFindSym("_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE");
-    const u32 rc = real_fn ? real_fn(uid) : 0u;
+    static u8 resolved;
+    Fn fn = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);
+    if (!fn && !__atomic_load_n(&resolved, __ATOMIC_ACQUIRE)) {
+        fn = (Fn)sdkFindSym("_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE");
+        __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE);
+        __atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+    }
+    const u32 rc = fn ? fn(uid) : 0u;
     if (rc && standin_no_ro && (standinHost.flags & HST_FLAG_VIRT_NACP)) return 0u;
     return rc;
 }
@@ -222,8 +272,14 @@ __attribute__((visibility("default"), used, section(".text.rtld_wrap")))
 u32 _ZN2nn3ngc15ProfanityFilter10InitializeEPvm(void* self, void* work, u64 sz) {
     typedef u32 (*Fn)(void*, void*, u64);
     static Fn real_fn;
-    if (!real_fn) real_fn = (Fn)sdkFindSym("_ZN2nn3ngc15ProfanityFilter10InitializeEPvm");
-    const u32 rc = real_fn ? real_fn(self, work, sz) : 0u;
+    static u8 resolved;
+    Fn fn = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);
+    if (!fn && !__atomic_load_n(&resolved, __ATOMIC_ACQUIRE)) {
+        fn = (Fn)sdkFindSym("_ZN2nn3ngc15ProfanityFilter10InitializeEPvm");
+        __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE);
+        __atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+    }
+    const u32 rc = fn ? fn(self, work, sz) : 0u;
     if (rc && standin_no_ro) return 0u;
     return rc;
 }
@@ -232,8 +288,14 @@ __attribute__((visibility("default"), used, section(".text.rtld_wrap")))
 u32 _ZN2nn3ngc15ProfanityFilter10InitializeEPvmb(void* self, void* work, u64 sz, u8 flag) {
     typedef u32 (*Fn)(void*, void*, u64, u8);
     static Fn real_fn;
-    if (!real_fn) real_fn = (Fn)sdkFindSym("_ZN2nn3ngc15ProfanityFilter10InitializeEPvmb");
-    const u32 rc = real_fn ? real_fn(self, work, sz, flag) : 0u;
+    static u8 resolved;
+    Fn fn = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);
+    if (!fn && !__atomic_load_n(&resolved, __ATOMIC_ACQUIRE)) {
+        fn = (Fn)sdkFindSym("_ZN2nn3ngc15ProfanityFilter10InitializeEPvmb");
+        __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE);
+        __atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+    }
+    const u32 rc = fn ? fn(self, work, sz, flag) : 0u;
     if (rc && standin_no_ro) return 0u;
     return rc;
 }
@@ -242,19 +304,31 @@ __attribute__((visibility("default"), used, section(".text.rtld_wrap")))
 u64 _ZN2nn2oe18GetDesiredLanguageEv(void) {
     typedef u64 (*Fn)(void);
     static Fn real_fn;
+    static u8 resolved;
     if (standin_no_ro && (standinHost.flags & HST_FLAG_SPOOF_LANG) && standinHost.desired_lang_code) {
         return standinHost.desired_lang_code;
     }
-    if (!real_fn) real_fn = (Fn)sdkFindSym("_ZN2nn2oe18GetDesiredLanguageEv");
-    return real_fn ? real_fn() : standinHost.desired_lang_code;
+    Fn fn = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);
+    if (!fn && !__atomic_load_n(&resolved, __ATOMIC_ACQUIRE)) {
+        fn = (Fn)sdkFindSym("_ZN2nn2oe18GetDesiredLanguageEv");
+        __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE);
+        __atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+    }
+    return fn ? fn() : standinHost.desired_lang_code;
 }
 
 __attribute__((visibility("default"), used, section(".text.rtld_wrap")))
 u32 _ZN2nn7account18GetPreselectedUserEPNS0_3UidE(void* out_uid) {
     typedef u32 (*Fn)(void*);
     static Fn real_fn;
-    if (!real_fn) real_fn = (Fn)sdkFindSym("_ZN2nn7account18GetPreselectedUserEPNS0_3UidE");
-    const u32 rc = real_fn ? real_fn(out_uid) : 0x1e018196u;
+    static u8 resolved;
+    Fn fn = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);
+    if (!fn && !__atomic_load_n(&resolved, __ATOMIC_ACQUIRE)) {
+        fn = (Fn)sdkFindSym("_ZN2nn7account18GetPreselectedUserEPNS0_3UidE");
+        __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE);
+        __atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+    }
+    const u32 rc = fn ? fn(out_uid) : 0x1e018196u;
     if (rc && out_uid && standinHost.active && (standinHost.flags & HST_FLAG_HAS_UID)) {
         u64* dst = (u64*)out_uid;
         dst[0] = standinHost.uid_lo;
@@ -268,13 +342,17 @@ u32 _ZN2nn7account18GetPreselectedUserEPNS0_3UidE(void* out_uid) {
 __attribute__((visibility("default"), used, section(".text.rtld_wrap")))
 u32 _ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE(void* out_handle) {
     typedef u32 (*Fn)(void*);
-    typedef u32 (*OpenUserFn)(void*, const u64*);
     static Fn real_fn;
-    static OpenUserFn open_user_fn;
-    if (!real_fn) real_fn = (Fn)sdkFindSym("_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE");
-    const u32 rc = real_fn ? real_fn(out_handle) : 0x1e018196u;
+    static u8 resolved;
+    Fn fn = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);
+    if (!fn && !__atomic_load_n(&resolved, __ATOMIC_ACQUIRE)) {
+        fn = (Fn)sdkFindSym("_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE");
+        __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE);
+        __atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+    }
+    const u32 rc = fn ? fn(out_handle) : 0x1e018196u;
     if (rc && out_handle && standinHost.active && (standinHost.flags & HST_FLAG_HAS_UID)) {
-        if (!open_user_fn) open_user_fn = (OpenUserFn)sdkFindSym("_ZN2nn7account8OpenUserEPNS0_10UserHandleERKNS0_3UidE");
+        OpenUserFn open_user_fn = getOpenUserFn();
         if (open_user_fn) {
             const u64 uid[2] = { standinHost.uid_lo, standinHost.uid_hi };
             const u32 orc = open_user_fn(out_handle, uid);
@@ -290,13 +368,17 @@ u32 _ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE(void* out_handle) {
 __attribute__((visibility("default"), used, section(".text.rtld_wrap")))
 u8 _ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE(void* out_handle) {
     typedef u8 (*Fn)(void*);
-    typedef u32 (*OpenUserFn)(void*, const u64*);
     static Fn real_fn;
-    static OpenUserFn open_user_fn;
-    if (!real_fn) real_fn = (Fn)sdkFindSym("_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE");
-    const u8 ok = real_fn ? real_fn(out_handle) : 0u;
+    static u8 resolved;
+    Fn fn = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);
+    if (!fn && !__atomic_load_n(&resolved, __ATOMIC_ACQUIRE)) {
+        fn = (Fn)sdkFindSym("_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE");
+        __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE);
+        __atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+    }
+    const u8 ok = fn ? fn(out_handle) : 0u;
     if (!ok && out_handle && standinHost.active && (standinHost.flags & HST_FLAG_HAS_UID)) {
-        if (!open_user_fn) open_user_fn = (OpenUserFn)sdkFindSym("_ZN2nn7account8OpenUserEPNS0_10UserHandleERKNS0_3UidE");
+        OpenUserFn open_user_fn = getOpenUserFn();
         if (open_user_fn) {
             const u64 uid[2] = { standinHost.uid_lo, standinHost.uid_hi };
             if (open_user_fn(out_handle, uid) == 0u) {
@@ -319,20 +401,6 @@ static void dbgLogAbortBrk(const u64* r);
 static void dbgLogExit(const u64* r);
 static void dbgLogPort(const char* name, u32 rc);
 static void dbgInstallHandlersOnce(void);
-
-/// The services the game's description lets it open, written into this
-/// module's file by the tool that installs it (its data segment is stored
-/// uncompressed for that): names of up to 8 bytes, zero-padded. With a list,
-/// a refused service is stood in for only when no other form of it (the
-/// same name with another suffix: "nifm:u" for "nifm:a") is on it, since the
-/// SDK then asks for that form next. Without one, the forms SDKs ask for
-/// first (":a", ":s", ":sys", ":m", ":r") are left refused.
-__attribute__((used, visibility("hidden"))) volatile struct {
-    char magic[16];
-    u32 count;
-    u32 reserved;
-    char names[192][8];
-} standinAllowed = {"NX2STANDIN-SAC1", 0, 0, {{0}}};
 
 static u32 rd32(const volatile u8* p) {
     return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
@@ -366,20 +434,17 @@ static struct {
     u8 calls[256];  // answers to each command (its low byte), see standinAnswer
 } stood[STOOD];
 static u32 stood_count, stood_objects, stood_handles;
-/// What each handle is: the service (its index) and the session's kind:
-/// 'n' the session SM gave, 'd' that session made a domain, 's' one a
-/// session handed back. Looked up by the handle's low bits.
-static struct {
-    u8 kind;
-    u8 index;
-} stood_of[1024];
+/// What each handle is: the service (low byte = index) and the session's kind
+/// (high byte: 'n' session SM gave, 'd' domain, 's' sub-session). Packed into
+/// a u16 and accessed atomically so (kind, index) never tears across threads.
+static u16 stood_of[1024];
 
 static u32 stoodHandle(void) {
     return 0x40000000u | (1 + (__atomic_fetch_add(&stood_handles, 1, __ATOMIC_RELAXED) & 0x0FFFFFFFu));
 }
 static void stoodSet(u32 h, char kind, u32 index) {
-    stood_of[h & 1023].kind = (u8)kind;
-    stood_of[h & 1023].index = (u8)index;
+    const u16 packed = (u16)(((u16)(u8)kind << 8) | (u16)(index & 0xFFu));
+    __atomic_store_n(&stood_of[h & 1023], packed, __ATOMIC_RELEASE);
 }
 
 static u8* tls(void) {
@@ -417,41 +482,18 @@ static int neverStood(const char* n) {
     return 0;
 }
 
-static int allowed(const char* name) {
-    const u32 count = standinAllowed.count < 192 ? standinAllowed.count : 192;
-    for (u32 k = 0; k < count; k++)
-        if (same8(name, standinAllowed.names[k])) return 1;
-    return 0;
-}
-
 /// Whether the SDK may still be given the service in another form, so that
 /// the refusal is left as SM gave it.
 static int otherFormLikely(const char* name) {
     if (starts(name, "bcat") || starts(name, "ldn")) return 0;
     u32 stem = 0;
     while (stem < 8 && name[stem] && name[stem] != ':') stem++;
-    if (standinAllowed.count) {
-        static const char* const ends[] = {"", ":u", ":user", ":a", ":s", ":r", ":m", ":su", ":sc",
-                                           ":c", ":e", ":app", ":u0", ":u1", ":sys", ":t", ":d", ":p"};
-        for (u32 e = 0; e < sizeof ends / sizeof *ends; e++) {
-            char other[9] = {0};
-            u32 n = 0;
-            for (; n < stem; n++) other[n] = name[n];
-            const char* end = ends[e];
-            for (; *end && n < 9; end++) other[n++] = *end;
-            if (n > 8) continue;
-            u32 same = 1;
-            for (u32 k = 0; k < 9 && same; k++) same = other[k] == name[k];
-            if (!same && allowed(other)) return 1;
-        }
-        return 0;
-    }
     const char* suffix = name + stem;
-    return !__builtin_strcmp(suffix, ":a") || !__builtin_strcmp(suffix, ":s") ||
-           !__builtin_strcmp(suffix, ":sys") || !__builtin_strcmp(suffix, ":m") ||
-           !__builtin_strcmp(suffix, ":r") || !__builtin_strcmp(suffix, ":e") ||
-           !__builtin_strcmp(suffix, ":su") || !__builtin_strcmp(suffix, ":sc") ||
-           !__builtin_strcmp(suffix, ":aa") || !__builtin_strcmp(suffix, ":u1");
+    return strEqFull(suffix, ":a") || strEqFull(suffix, ":s") ||
+           strEqFull(suffix, ":sys") || strEqFull(suffix, ":m") ||
+           strEqFull(suffix, ":r") || strEqFull(suffix, ":e") ||
+           strEqFull(suffix, ":su") || strEqFull(suffix, ":sc") ||
+           strEqFull(suffix, ":aa") || strEqFull(suffix, ":u1");
 }
 
 /// Strictly offline / local hardware services allowed for Tier 2 real escalation
@@ -734,7 +776,8 @@ static int stoodPlain(const char* service, int first, u32 cmd, u32* out0, u32* o
 /// is given a new object's number, and a request that reads is answered
 /// with nothing read.
 static u32 standinAnswer(u8* m, u32 h) {
-    const u32 kind = stood_of[h & 1023].kind, index = stood_of[h & 1023].index % STOOD;
+    const u16 packed = __atomic_load_n(&stood_of[h & 1023], __ATOMIC_ACQUIRE);
+    const u32 kind = (u32)(packed >> 8), index = (u32)(packed & 0xFFu) % STOOD;
     const char* service = stood[index].name;
     const u32 type = rd32(m) & 0xFFFF;
     const u8* q = payload(m, "SFCI");
@@ -761,10 +804,15 @@ static u32 standinAnswer(u8* m, u32 h) {
         if (standinDebug.debug_log) dbgLogIpc(service, cmd, domain, first0, result);
         if (domain && !reads && !result && !plain)
             object = 0x100 * (2 + (__atomic_fetch_add(&stood_objects, 1, __ATOMIC_RELAXED) & 0x3FFF));
-        if (*calls < 4 && !reads && !result && !plain) {
-            (*calls)++;
-            copy = stoodHandle();
-            if (!domain) move = stoodHandle();
+        if (!reads && !result && !plain) {
+            u8 prev = __atomic_load_n(calls, __ATOMIC_RELAXED);
+            while (prev < 4) {
+                if (__atomic_compare_exchange_n(calls, &prev, (u8)(prev + 1), 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    copy = stoodHandle();
+                    if (!domain) move = stoodHandle();
+                    break;
+                }
+            }
         }
     }
     if (copy) stoodSet(copy, 's', index);
@@ -800,7 +848,7 @@ static u32 standinAnswer(u8* m, u32 h) {
 /// form) and SM refused it, the answer is made over into a session of the
 /// module's, if the service is one to stand in for.
 /// Also tracks real aoc:u handles when AOC/Upgrade Pack redirection is active.
-#define AOC_MAX 8
+#define AOC_MAX STANDIN_AOC_MAX
 #define AOC_SYNTH_HANDLE    0x52000001u
 #define AOC_EVENT_HANDLE    0x52000002u
 #define HST_STORAGE_HANDLE  0x52000010u
@@ -810,26 +858,41 @@ static u32 standinAnswer(u8* m, u32 h) {
 static u32 app_oe_handles[4];
 static u32 app_proxy_handles[4];
 static u32 app_fn_handles[8];
+static u32 app_oe_count;
+static u32 app_proxy_count;
+static u32 app_fn_count;
 static u8  app_lock;
 static u8  auto_logo_sent;
 
-static void htrackAdd(u32* arr, u32 cap, u32 h) {
+static void htrackAdd(u32* arr, u32 cap, u32* cnt, u32 h) {
     if (!h) return;
     while (__atomic_test_and_set(&app_lock, __ATOMIC_ACQUIRE)) svcSleepThread(0);
+    int empty = -1;
     for (u32 k = 0; k < cap; k++) {
-        if (arr[k] == h || !arr[k]) { arr[k] = h; break; }
+        if (arr[k] == h) { empty = -2; break; }
+        if (!arr[k] && empty < 0) empty = (int)k;
+    }
+    if (empty >= 0) {
+        __atomic_store_n(&arr[empty], h, __ATOMIC_RELEASE);
+        __atomic_fetch_add(cnt, 1, __ATOMIC_RELEASE);
     }
     __atomic_clear(&app_lock, __ATOMIC_RELEASE);
 }
-static int htrackHas(const u32* arr, u32 cap, u32 h) {
-    if (!h) return 0;
-    for (u32 k = 0; k < cap; k++) if (arr[k] == h) return 1;
+static int htrackHas(const u32* arr, u32 cap, const u32* cnt, u32 h) {
+    if (!h || !__atomic_load_n(cnt, __ATOMIC_ACQUIRE)) return 0;
+    for (u32 k = 0; k < cap; k++)
+        if (__atomic_load_n(&arr[k], __ATOMIC_ACQUIRE) == h) return 1;
     return 0;
 }
-static void htrackDel(u32* arr, u32 cap, u32 h) {
-    if (!h) return;
+static void htrackDel(u32* arr, u32 cap, u32* cnt, u32 h) {
+    if (!h || !__atomic_load_n(cnt, __ATOMIC_ACQUIRE)) return;
     while (__atomic_test_and_set(&app_lock, __ATOMIC_ACQUIRE)) svcSleepThread(0);
-    for (u32 k = 0; k < cap; k++) if (arr[k] == h) arr[k] = 0;
+    for (u32 k = 0; k < cap; k++) {
+        if (arr[k] == h) {
+            __atomic_store_n(&arr[k], 0, __ATOMIC_RELEASE);
+            __atomic_fetch_sub(cnt, 1, __ATOMIC_RELEASE);
+        }
+    }
     __atomic_clear(&app_lock, __ATOMIC_RELEASE);
 }
 static u32 extractFirstMoveHandle(const u8* m) {
@@ -838,41 +901,42 @@ static u32 extractFirstMoveHandle(const u8* m) {
     const u32 off = 12 + ((d & 1) ? 8 : 0) + 4 * ((d >> 1) & 15);
     return (((d >> 5) & 15) >= 1 && off + 4 <= 0x100) ? rd32(m + off) : 0;
 }
-__attribute__((used, visibility("hidden"))) volatile struct {
-    char magic[16];
-    u32 active;
-    u32 count;
-    struct {
-        u32 index;
-        char path[128];
-    } entries[AOC_MAX];
-    char p0_romfs[128];
-} standinAoc = {"NX2STANDIN-AOC1", 0, 0, {{0, {0}}}, {0}};
+__attribute__((used, visibility("hidden"))) volatile StandinAocBlob standinAoc = {
+    STANDIN_AOC_MAGIC, 0, 0, {{0, {0}}}, {0}
+};
 
 static u32 aoc_real_handles[8];
+static u32 aoc_real_count;
 static u8 aoc_lock;
 static void aocTrackAdd(u32 h) {
     if (!h) return;
     while (__atomic_test_and_set(&aoc_lock, __ATOMIC_ACQUIRE)) svcSleepThread(0);
+    int empty = -1;
     for (u32 k = 0; k < 8; k++) {
-        if (aoc_real_handles[k] == h || !aoc_real_handles[k]) {
-            aoc_real_handles[k] = h;
-            break;
-        }
+        if (aoc_real_handles[k] == h) { empty = -2; break; }
+        if (!aoc_real_handles[k] && empty < 0) empty = (int)k;
+    }
+    if (empty >= 0) {
+        __atomic_store_n(&aoc_real_handles[empty], h, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&aoc_real_count, 1, __ATOMIC_RELEASE);
     }
     __atomic_clear(&aoc_lock, __ATOMIC_RELEASE);
 }
 static int aocTrackHas(u32 h) {
-    if (!h) return 0;
+    if (!h || !__atomic_load_n(&aoc_real_count, __ATOMIC_ACQUIRE)) return 0;
     for (u32 k = 0; k < 8; k++)
-        if (aoc_real_handles[k] == h) return 1;
+        if (__atomic_load_n(&aoc_real_handles[k], __ATOMIC_ACQUIRE) == h) return 1;
     return 0;
 }
 static void aocTrackDel(u32 h) {
-    if (!h) return;
+    if (!h || !__atomic_load_n(&aoc_real_count, __ATOMIC_ACQUIRE)) return;
     while (__atomic_test_and_set(&aoc_lock, __ATOMIC_ACQUIRE)) svcSleepThread(0);
-    for (u32 k = 0; k < 8; k++)
-        if (aoc_real_handles[k] == h) aoc_real_handles[k] = 0;
+    for (u32 k = 0; k < 8; k++) {
+        if (aoc_real_handles[k] == h) {
+            __atomic_store_n(&aoc_real_handles[k], 0, __ATOMIC_RELEASE);
+            __atomic_fetch_sub(&aoc_real_count, 1, __ATOMIC_RELEASE);
+        }
+    }
     __atomic_clear(&aoc_lock, __ATOMIC_RELEASE);
 }
 
@@ -908,12 +972,12 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
     }
     if (!valid_sm_name) {
         if (standinHost.active) {
-            if (req_cmd == 0 && htrackHas(app_oe_handles, 4, h)) {
+            if (req_cmd == 0 && htrackHas(app_oe_handles, 4, &app_oe_count, h)) {
                 const u32 nh = extractFirstMoveHandle(m);
-                if (nh) htrackAdd(app_proxy_handles, 4, nh);
-            } else if (req_cmd == 20 && htrackHas(app_proxy_handles, 4, h)) {
+                if (nh) htrackAdd(app_proxy_handles, 4, &app_proxy_count, nh);
+            } else if (req_cmd == 20 && htrackHas(app_proxy_handles, 4, &app_proxy_count, h)) {
                 const u32 nh = extractFirstMoveHandle(m);
-                if (nh) htrackAdd(app_fn_handles, 8, nh);
+                if (nh) htrackAdd(app_fn_handles, 8, &app_fn_count, nh);
             }
             /* Auto-discover IApplicationFunctions opened by sdk before standinInit():
              * PopLaunchParameter(cmd=1, kind=2) returning am::ResultNoData (0x480) on StartupUserAccount=0 Hosts! */
@@ -922,7 +986,7 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
                 const u8* ans = payload(m, "SFCO");
                 if (ans && rd32(ans + 8) == 0x00000480u) {
                     const int is_dom = (ans >= m + 32);
-                    htrackAdd(app_fn_handles, 8, h);
+                    htrackAdd(app_fn_handles, 8, &app_fn_count, h);
                     if (standinDebug.debug_log) dbgLogSm("SYNTH_UID", "appletOE", is_dom ? "autoPopDom" : "autoPopPlain");
                     if (is_dom) saveAnswerDomain(m, 0, 0, 0, HST_STORAGE_HANDLE);
                     else saveAnswerPlain(m, 0, HST_STORAGE_HANDLE);
@@ -946,7 +1010,7 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
     const u32 said = q ? (answer ? rd32(answer + 8) : 0) : shortResult(m);
     if (!said && same8(name, "appletOE")) {
         const u32 aoh = extractFirstMoveHandle(m);
-        if (aoh) htrackAdd(app_oe_handles, 4, aoh);
+        if (aoh) htrackAdd(app_oe_handles, 4, &app_oe_count, aoh);
     }
     if (!said && (standinHost.flags & HST_FLAG_AUTO_LOGO) &&
         (same8(name, "hid") || same8(name, "aud:u")) &&
@@ -1001,10 +1065,6 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
 
     /* Tier 1a: check if Host itself permits a lower-privilege alt form */
     if (otherFormLikely(name)) {
-        if (standinAllowed.count) {
-            if (standinDebug.debug_log) dbgLogSm("SKIP_SAC", name, 0);
-            return rc;
-        }
         char alt[9] = {0};
         if (hostHasAltForm(h, !q, name, alt)) {
             if (standinDebug.debug_log) dbgLogSm("SKIP_ALT", name, alt);
@@ -1098,13 +1158,11 @@ static u32 sendReal(u8* m, u64 size, u32 h, int user_buffer) {
 // title's own: when a folder is set and the SDK's calls couldn't be patched,
 // the game is ended as it starts (standinInit); when the card can't be
 // opened, the account save is answered "not there".
-__attribute__((used, visibility("hidden"))) volatile struct {
-    char magic[16];
-    char dir[0x200];
-    u64 title;  // the game's own id, for a save asked by id (0: not told)
-} standinSaves = {"NX2STANDIN-SAV1", {0}, 0};
+__attribute__((used, visibility("hidden"))) volatile StandinSaveBlob standinSaves = {
+    STANDIN_SAVE_MAGIC, {0}, 0
+};
 
-#define SAVE_HANDLE(h) (((u32)(h) & 0xF0000000u) == 0x50000000u)
+#define SAVE_HANDLE(h) (((u32)(h) & 0xFFFF0000u) == 0x50000000u)
 #define SAVE_OBJECT(id) (((u32)(id) & 0xFFFF0000u) == 0x4E580000u)
 #define SAVE_SLOTS 192
 #define SAVE_USERS 16
@@ -1124,6 +1182,7 @@ static struct {
     char prefix[0x230];  // "<dir>/<user id|device|temp|cache>"
 } save_users[SAVE_USERS];
 static u32 save_user_count;
+static u32 save_domain_active;  // count of open 0x4E58xxxx domain objects (fast-path guard)
 static Handle save_sd;  // the SD card's file system
 static int save_state;  // 0: no folder set; 1: served; 2: a folder set, and the card not reached
 static int aoc_sd_ok;   // 1: save_sd is open and usable for AOC/S2E storage images
@@ -1199,10 +1258,15 @@ __attribute__((noinline)) static void dbgInitFile(void) {
     dbg_ready = 1;
 }
 
-__attribute__((noinline)) static void dbgAppendRaw(const char* line, u32 len) {
-    if (!dbg_ready || !save_sd || !len) return;
+static void dbgTake(void) {
     for (u32 tries = 0; __atomic_test_and_set(&dbg_lock, __ATOMIC_ACQUIRE); tries++)
         svcSleepThread(tries < 4 ? 0 : 100000);
+}
+static void dbgGive(void) { __atomic_clear(&dbg_lock, __ATOMIC_RELEASE); }
+
+__attribute__((noinline)) static void dbgAppendRaw(const char* line, u32 len) {
+    if (!dbg_ready || !save_sd || !len) return;
+    dbgTake();
     u8* t = tls();
     u8 saved_tls[0x100];
     for (u32 k = 0; k < 0x100; k++) saved_tls[k] = t[k];
@@ -1227,18 +1291,23 @@ __attribute__((noinline)) static void dbgAppendRaw(const char* line, u32 len) {
         serviceClose(&file);
     }
     for (u32 k = 0; k < 0x100; k++) t[k] = saved_tls[k];
-    __atomic_clear(&dbg_lock, __ATOMIC_RELEASE);
+    dbgGive();
 }
 
 __attribute__((noinline)) static void dbgLogSm(const char* tag, const char* name, const char* extra) {
     if (!dbg_ready) return;
     if (tag[0] == 'O' && tag[1] == 'K') {
-        for (u32 k = 0; k < dbg_sm_seen_count; k++)
-            if (same8(name, dbg_sm_seen[k])) return;
-        if (dbg_sm_seen_count < 48) {
+        int dup = 0;
+        dbgTake();
+        for (u32 k = 0; k < dbg_sm_seen_count; k++) {
+            if (same8(name, dbg_sm_seen[k])) { dup = 1; break; }
+        }
+        if (!dup && dbg_sm_seen_count < 48) {
             for (u32 k = 0; k < 8; k++) dbg_sm_seen[dbg_sm_seen_count][k] = name[k];
             dbg_sm_seen_count++;
         }
+        dbgGive();
+        if (dup) return;
     }
     char buf[96];
     u32 p = 0;
@@ -1256,10 +1325,24 @@ __attribute__((noinline)) static void dbgLogSm(const char* tag, const char* name
 
 __attribute__((noinline)) static void dbgTrackHandle(u32 h, const char* name) {
     if (!dbg_ready || !h || !name || !name[0]) return;
-    const u32 slot = __atomic_fetch_add(&dbg_hmap_pos, 1, __ATOMIC_RELAXED) & 63u;
+    dbgTake();
+    const u32 slot = (dbg_hmap_pos++) & 63u;
     dbg_hmap[slot].h = h;
     for (u32 k = 0; k < 8; k++) dbg_hmap[slot].name[k] = name[k];
     dbg_hmap[slot].name[8] = 0;
+    dbgGive();
+}
+
+static void dbgLookupHandleName(u32 h, char out[9]) {
+    out[0] = 0;
+    dbgTake();
+    for (u32 k = 0; k < 64; k++) {
+        if (dbg_hmap[k].h == h) {
+            for (u32 j = 0; j < 9; j++) out[j] = dbg_hmap[k].name[j];
+            break;
+        }
+    }
+    dbgGive();
 }
 
 __attribute__((noinline)) static void dbgLogBreak(const u64* r) {
@@ -1277,8 +1360,8 @@ __attribute__((noinline)) static void dbgLogBreak(const u64* r) {
             has_res = 1;
         }
     }
-    /* Saved trampoline frame is at (u8*)r + 0x2c0: [0]=caller x29, [1]=caller x30 (LR) */
-    const u64* tf = (const u64*)((const u8*)r + 0x2c0);
+    /* Saved trampoline frame is at (u8*)r + STANDIN_HOOK_FRAME_SIZE: [0]=caller x29, [1]=caller x30 (LR) */
+    const u64* tf = (const u64*)((const u8*)r + STANDIN_HOOK_FRAME_SIZE);
     u64 fp = tf[0];
     u64 lr0 = tf[1];
     char buf[220];
@@ -1325,7 +1408,7 @@ __attribute__((noinline)) static void dbgLogAbortBrk(const u64* r) {
     if (!dbg_ready) return;
     const u32 w19 = (u32)r[18];  /* x19 saved at [sp, #0x90] in hooks.s = AbortImpl nn::Result */
     const u32 w0 = (u32)r[0];
-    const u64* tf = (const u64*)((const u8*)r + 0x2c0);
+    const u64* tf = (const u64*)((const u8*)r + STANDIN_HOOK_FRAME_SIZE);
     u64 fp = tf[0];
     u64 cur_lr = tf[1] & 0x0000FFFFFFFFFFFFull;
     char buf[240];
@@ -1365,7 +1448,7 @@ __attribute__((noinline)) static void dbgLogAbortBrk(const u64* r) {
 
 __attribute__((noinline)) static void dbgLogExit(const u64* r) {
     if (!dbg_ready) return;
-    const u64* tf = (const u64*)((const u8*)r + 0x2c0);
+    const u64* tf = (const u64*)((const u8*)r + STANDIN_HOOK_FRAME_SIZE);
     u64 fp = tf[0];
     u64 cur_lr = tf[1] & 0x0000FFFFFFFFFFFFull;
     char buf[180];
@@ -1560,17 +1643,15 @@ __attribute__((noinline)) static void dbgLogSvcErr(const char* tag, u32 h, u32 c
     if (!dbg_ready) return;
     const u32 seq = __atomic_fetch_add(&dbg_err_count, 1, __ATOMIC_RELAXED);
     if (seq >= 64) return;
-    const char* sname = 0;
-    for (u32 k = 0; k < 64; k++) {
-        if (dbg_hmap[k].h == h) { sname = dbg_hmap[k].name; break; }
-    }
+    char sname[9];
+    dbgLookupHandleName(h, sname);
     char buf[112];
     u32 p = 0;
     p = dbgPutStr(buf, p, sizeof buf, tag);
     p = dbgPutStr(buf, p, sizeof buf, " #");
     p = dbgPutDec(buf, p, sizeof buf, seq);
     p = dbgPutStr(buf, p, sizeof buf, " ");
-    if (sname && sname[0]) p = dbgPutStr(buf, p, sizeof buf, sname);
+    if (sname[0]) p = dbgPutStr(buf, p, sizeof buf, sname);
     else p = dbgPutHex(buf, p, sizeof buf, h);
     p = dbgPutStr(buf, p, sizeof buf, " cmd=");
     p = dbgPutDec(buf, p, sizeof buf, cmd);
@@ -1584,16 +1665,14 @@ __attribute__((noinline)) static void dbgLogHostErr(u32 h, u32 cmd, u32 rc) {
     if (!dbg_ready) return;
     const u32 seq = __atomic_fetch_add(&dbg_err_count, 1, __ATOMIC_RELAXED);
     if (seq >= 64) return;
-    const char* sname = 0;
-    for (u32 k = 0; k < 64; k++) {
-        if (dbg_hmap[k].h == h) { sname = dbg_hmap[k].name; break; }
-    }
+    char sname[9];
+    dbgLookupHandleName(h, sname);
     char buf[96];
     u32 p = 0;
     p = dbgPutStr(buf, p, sizeof buf, "HOST_ERR #");
     p = dbgPutDec(buf, p, sizeof buf, seq);
     p = dbgPutStr(buf, p, sizeof buf, " ");
-    if (sname && sname[0]) p = dbgPutStr(buf, p, sizeof buf, sname);
+    if (sname[0]) p = dbgPutStr(buf, p, sizeof buf, sname);
     else p = dbgPutHex(buf, p, sizeof buf, h);
     p = dbgPutStr(buf, p, sizeof buf, " cmd=");
     p = dbgPutDec(buf, p, sizeof buf, cmd);
@@ -1608,10 +1687,17 @@ __attribute__((noinline)) static void dbgLogIpc(const char* svc, u32 cmd, int do
     /* Deduplicate consecutive identical (svc, cmd) bursts (e.g. 100x BuildRandom) so later services stay visible */
     static char last_svc[9];
     static u32 last_cmd = ~0u;
-    if (cmd == last_cmd && same8(svc, last_svc)) return;
-    for (u32 k = 0; k < 8; k++) last_svc[k] = svc[k];
-    last_svc[8] = 0;
-    last_cmd = cmd;
+    int dup = 0;
+    dbgTake();
+    if (cmd == last_cmd && same8(svc, last_svc)) {
+        dup = 1;
+    } else {
+        for (u32 k = 0; k < 8; k++) last_svc[k] = svc[k];
+        last_svc[8] = 0;
+        last_cmd = cmd;
+    }
+    dbgGive();
+    if (dup) return;
     const u32 seq = __atomic_fetch_add(&dbg_ipc_count, 1, __ATOMIC_RELAXED);
     if (seq >= 128) return;
     char buf[96];
@@ -1674,7 +1760,9 @@ static int saveUser(u64 lo, u64 hi) {
     if (!ready) {
         const Result rc = saveMkdir(save_users[at].prefix);
         if (R_FAILED(rc) && rc != 0x402) return -1;
+        saveTake();
         save_users[at].ready = 1;
+        saveGive();
     }
     return at;
 }
@@ -1698,20 +1786,31 @@ static u8* saveData(u8* m, const HipcParsedRequest* req) {
 
 /// The paths of a request to the save's file system (its pointer buffers),
 /// given the user's folder before them. At most two (a rename's). 0 when one
-/// doesn't fit: the request is then not sent on (cut short, it would name
-/// another file).
+/// doesn't fit or attempts sandbox escape ("..", backslash, or relative path).
 static int savePaths(HipcParsedRequest* req, const char* prefix, char (*paths)[0x301]) {
     const u32 count = req->meta.num_send_statics < 2 ? req->meta.num_send_statics : 2;
     for (u32 k = 0; k < count; k++) {
         HipcStaticDescriptor* desc = &req->data.send_statics[k];
         const char* said = hipcGetStaticAddress(desc);
         const u64 size = hipcGetStaticSize(desc);
+        if (!said || size == 0) return 0;
+        u64 slen = 0;
+        while (slen < size && said[slen]) slen++;
+        if (slen > 0 && said[0] != '/') return 0;
+        for (u64 j = 0; j < slen; j++) {
+            if (said[j] == '\\') return 0;
+            if (said[j] == '.' && j + 1 < slen && said[j + 1] == '.') {
+                const int prev_ok = (j == 0 || said[j - 1] == '/');
+                const int next_ok = (j + 2 == slen || said[j + 2] == '/');
+                if (prev_ok && next_ok) return 0;
+            }
+        }
         char* p = paths[k];
         u32 n = 0;
         for (; prefix[n] && n < 0x300; n++) p[n] = prefix[n];
         // (the save's root, "/", is the user's folder itself)
-        const int root = said && size >= 2 && said[0] == '/' && !said[1];
-        for (u64 j = 0; said && !root && j < size && said[j]; j++) {
+        const int root = (slen == 1 && said[0] == '/');
+        for (u64 j = 0; !root && j < slen; j++) {
             if (n >= 0x300) return 0;
             p[n++] = said[j];
         }
@@ -1808,7 +1907,7 @@ __attribute__((noinline)) static int aocOpenSdFile(const volatile char* vpath, H
 }
 
 /// Handles IStorage commands (Read=0, GetSize=4) on an SD-backed AOC/S2E image.
-__attribute__((noinline)) static u32 aocStorageHandle(u8* m, u64 size, int user_buffer, HipcParsedRequest* req, u8* d, u32 at, int domain) {
+__attribute__((noinline)) static u32 aocStorageHandle(u8* m, u64 size, int user_buffer, HipcParsedRequest* req, u8* d, Handle real, u64 file_size, int domain) {
     const u64 limit = user_buffer ? size : 0x100;
     const u8* q = domain ? d + 16 : d;
     if (q + 16 > m + limit || rd32(q) != SFCI) {
@@ -1819,7 +1918,7 @@ __attribute__((noinline)) static u32 aocStorageHandle(u8* m, u64 size, int user_
     const u32 cmd = rd32(q + 8);
     if (cmd == 4) {  // IStorage::GetSize
         u8 out8[8];
-        const u64 sz = save_slots[at].file_size;
+        const u64 sz = file_size;
         put32(out8, (u32)sz);
         put32(out8 + 4, (u32)(sz >> 32));
         if (domain) saveAnswerDomain(m, 0, out8, 8, 0);
@@ -1841,13 +1940,13 @@ __attribute__((noinline)) static u32 aocStorageHandle(u8* m, u64 size, int user_
         void* rbuf = (void*)hipcGetBufferAddress(&req->data.recv_buffers[0]);
         const u64 rcap = hipcGetBufferSize(&req->data.recv_buffers[0]);
         u32 rc = 0;
-        if (rsz > rcap || off > save_slots[at].file_size || rsz > save_slots[at].file_size - off) {
+        if (rsz > rcap || off > file_size || rsz > file_size - off) {
             rc = 0x2EE202u;
         } else if (rsz > 0) {
             struct { u32 opt; u32 pad; u64 off; u64 sz; } in = {0, 0, off, rsz};
             u64 got = 0;
             Service f;
-            serviceCreate(&f, save_slots[at].real);
+            serviceCreate(&f, real);
             rc = serviceDispatchInOut(&f, 0, in, got,
                 .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out | SfBufferAttr_HipcMapTransferAllowsNonSecure},
                 .buffers = {{rbuf, rsz}});
@@ -2039,7 +2138,7 @@ __attribute__((noinline)) static int appFnTry(u8* m, u64 size, u32 h, int user_b
     }
 
     if (!standinHost.active || (type != 4 && type != 6)) return 0;
-    if (!htrackHas(app_fn_handles, 8, h)) return 0;
+    if (!htrackHas(app_fn_handles, 8, &app_fn_count, h)) return 0;
 
     HipcParsedRequest req = hipcParseRequest(m);
     u8* d = saveData(m, &req);
@@ -2195,16 +2294,26 @@ static u32 saveSend(u8* m, u64 size, Handle to, int user_buffer) {
 /// made a domain's again.
 __attribute__((noinline)) static u32 saveDomain(u8* m, u64 size, int user_buffer, HipcParsedRequest* req, u8* d, u32 object) {
     const u32 at = object & 0xFFFF;
-    if (at >= SAVE_SLOTS || save_slots[at].kind == SaveFree) {
+    if (at >= SAVE_SLOTS) {
         saveAnswerDomain(m, SAVE_NONE, 0, 0, 0);
         return 0;
     }
-    if (save_slots[at].kind == SaveAocStorage) {
-        return aocStorageHandle(m, size, user_buffer, req, d, at, 1);
+    saveTake();
+    const u8 kind = save_slots[at].kind;
+    const u8 user = save_slots[at].user;
+    const Handle slot_real = save_slots[at].real;
+    const u64 file_size = save_slots[at].file_size;
+    saveGive();
+    if (kind == SaveFree) {
+        saveAnswerDomain(m, SAVE_NONE, 0, 0, 0);
+        return 0;
+    }
+    if (kind == SaveAocStorage) {
+        return aocStorageHandle(m, size, user_buffer, req, d, slot_real, file_size, 1);
     }
     char paths[2][0x301];
-    const int fs = save_slots[at].kind == SaveFs;
-    const Handle real = fs ? save_sd : save_slots[at].real;
+    const int fs = (kind == SaveFs);
+    const Handle real = fs ? save_sd : slot_real;
     const u32 fs_cmd = (fs && rd32(d + 16) == SFCI) ? rd32(d + 24) : ~0u;
     // the domain's 16 bytes out: what follows them moved down, four words fewer
     u32 lists = req->meta.num_recv_statics;
@@ -2212,7 +2321,7 @@ __attribute__((noinline)) static u32 saveDomain(u8* m, u64 size, int user_buffer
     u8* end = (u8*)req->data.data_words + 4 * req->meta.num_data_words + 8 * lists;
     const u64 limit = user_buffer ? size : 0x100;
     if (end > m + limit || d + 32 > end || req->meta.num_data_words < 8 ||
-        (fs && !savePaths(req, save_users[save_slots[at].user % SAVE_USERS].prefix, paths))) {
+        (fs && !savePaths(req, save_users[user % SAVE_USERS].prefix, paths))) {
         saveAnswerDomain(m, SAVE_NONE, 0, 0, 0);
         return 0;
     }
@@ -2259,6 +2368,7 @@ __attribute__((noinline)) static u32 saveDomain(u8* m, u64 size, int user_buffer
             svcCloseHandle(given);
             if (!result) result = SAVE_NONE;
         } else {
+            __atomic_fetch_add(&save_domain_active, 1, __ATOMIC_RELEASE);
             made = 0x4E580000u | (u32)slot;
         }
     }
@@ -2274,7 +2384,7 @@ __attribute__((noinline)) static u32 saveDomain(u8* m, u64 size, int user_buffer
 /// the card's to say, and it is never made a domain.
 /// (Apart, as saveDomain is, so that the room for the paths is taken from the
 /// stack only when a save is really asked of.)
-__attribute__((noinline)) static u32 saveSession(u8* m, u64 size, int user_buffer, u32 at) {
+__attribute__((noinline)) static u32 saveSession(u8* m, u64 size, int user_buffer, u8 user) {
     HipcParsedRequest req = hipcParseRequest(m);
     const u32 type = req.meta.type;
     if (type == 5 || type == 7) {
@@ -2282,7 +2392,7 @@ __attribute__((noinline)) static u32 saveSession(u8* m, u64 size, int user_buffe
         const u32 cmd = d + 16 <= m + (user_buffer ? size : 0x100) && rd32(d) == SFCI ? rd32(d + 8) : ~0u;
         if (cmd == 3) return saveSend(m, size, save_sd, user_buffer);
         if (cmd == 2 || cmd == 4) {
-            const int slot = saveSlot(SaveFs, save_slots[at].user, 0);
+            const int slot = saveSlot(SaveFs, user, 0);
             if (slot < 0) saveAnswerPlain(m, SAVE_NONE, 0);
             else saveAnswerPlain(m, 0, 0x50000000u | (u32)slot);
             return 0;
@@ -2294,7 +2404,7 @@ __attribute__((noinline)) static u32 saveSession(u8* m, u64 size, int user_buffe
     const u64 limit = user_buffer ? size : 0x100;
     const u32 fs_cmd = (dreq + 16 <= m + limit && rd32(dreq) == SFCI) ? rd32(dreq + 8) : ~0u;
     char paths[2][0x301];
-    if (!savePaths(&req, save_users[save_slots[at].user % SAVE_USERS].prefix, paths)) {
+    if (!savePaths(&req, save_users[user % SAVE_USERS].prefix, paths)) {
         saveAnswerPlain(m, SAVE_NONE, 0);
         return 0;
     }
@@ -2329,17 +2439,23 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
             *out = 0xF601;
             return 1;
         }
-        if (save_slots[at].kind == SaveAocStorage) {
+        saveTake();
+        const u8 kind = save_slots[at].kind;
+        const u8 user = save_slots[at].user;
+        const Handle slot_real = save_slots[at].real;
+        const u64 file_size = save_slots[at].file_size;
+        saveGive();
+        if (kind == SaveAocStorage) {
             HipcParsedRequest sreq = hipcParseRequest(m);
             u8* sd = saveData(m, &sreq);
-            *out = aocStorageHandle(m, size, user_buffer, &sreq, sd, at, 0);
+            *out = aocStorageHandle(m, size, user_buffer, &sreq, sd, slot_real, file_size, 0);
             return 1;
         }
-        if (save_slots[at].kind != SaveFs) {
+        if (kind != SaveFs) {
             *out = 0xF601;
             return 1;
         }
-        *out = saveSession(m, size, user_buffer, at);
+        *out = saveSession(m, size, user_buffer, user);
         return 1;
     }
     if (type != 4 && type != 6) return 0;
@@ -2421,6 +2537,10 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
             const Handle real = save_slots[at].real;
             save_slots[at].kind = SaveFree;
             saveGive();
+            if (kind != SaveFree) {
+                u32 prev = __atomic_load_n(&save_domain_active, __ATOMIC_RELAXED);
+                while (prev > 0 && !__atomic_compare_exchange_n(&save_domain_active, &prev, prev - 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+            }
             if (kind == SaveObject || kind == SaveAocStorage) svcCloseHandle(real);
         }
         zero(m, 0x100);
@@ -2446,7 +2566,7 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
                     const int ok = aocOpenSdFile(standinAoc.entries[k].path, &fh, &fsz);
                     const int slot = ok ? saveSlotEx(SaveAocStorage, 0, fh, fsz) : -1;
                     if (slot < 0) { if (ok) svcCloseHandle(fh); saveAnswerDomain(m, SAVE_NONE, 0, 0, 0); }
-                    else saveAnswerDomain(m, 0, 0, 0, 0x4E580000u | (u32)slot);
+                    else { __atomic_fetch_add(&save_domain_active, 1, __ATOMIC_RELEASE); saveAnswerDomain(m, 0, 0, 0, 0x4E580000u | (u32)slot); }
                     *out = 0;
                     return 1;
                 }
@@ -2461,7 +2581,7 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
             const int ok = aocOpenSdFile(standinAoc.p0_romfs, &fh, &fsz);
             const int slot = ok ? saveSlotEx(SaveAocStorage, 0, fh, fsz) : -1;
             if (slot < 0) { if (ok) svcCloseHandle(fh); saveAnswerDomain(m, SAVE_NONE, 0, 0, 0); }
-            else saveAnswerDomain(m, 0, 0, 0, 0x4E580000u | (u32)slot);
+            else { __atomic_fetch_add(&save_domain_active, 1, __ATOMIC_RELEASE); saveAnswerDomain(m, 0, 0, 0, 0x4E580000u | (u32)slot); }
             *out = 0;
             return 1;
         }
@@ -2490,41 +2610,11 @@ __attribute__((noinline)) static int savesTry(u8* m, u64 size, u32 h, int user_b
     const int user = save_state == 1 ? saveUser(lo, hi) : -1;
     const int slot = user < 0 ? -1 : saveSlot(SaveFs, (u8)user, 0);
     if (slot < 0) saveAnswerDomain(m, SAVE_NONE, 0, 0, 0);
-    else saveAnswerDomain(m, 0, 0, 0, 0x4E580000u | (u32)slot);
+    else { __atomic_fetch_add(&save_domain_active, 1, __ATOMIC_RELEASE); saveAnswerDomain(m, 0, 0, 0, 0x4E580000u | (u32)slot); }
     *out = 0;
     return 1;
 }
 
-#if defined(STANDIN_DIAG) && (STANDIN_DIAG == 7 || STANDIN_DIAG == 8 || STANDIN_DIAG == 9)
-// (builds 7 to 9: build 6 without hooks.s. Its entries and trampolines are these, never run)
-void standinEntry16(void) {}
-void standinEntry12(void) {}
-void standinEntry17(void) {}
-void standinEntry18(void) {}
-void standinEntry21(void) {}
-void standinEntry22(void) {}
-u32 standinTrampolines[64 * 4];
-#if STANDIN_DIAG == 8
-// (build 8: build 7 with its code made longer than a page, by instructions that do nothing and are never run)
-__asm__(".section .text.pad8, \"ax\"\n"
-        ".global standinPad8\n"
-        ".hidden standinPad8\n"
-        "standinPad8:\n"
-        ".fill 1200, 4, 0xd503201f\n"
-        ".previous\n");
-extern const u32 standinPad8[];
-#endif
-#if STANDIN_DIAG == 9
-// (build 9: build 7 with a few brk instructions in its code, never run, as the trampolines are before they are written)
-__asm__(".section .text.pad9, \"ax\"\n"
-        ".global standinPad9\n"
-        ".hidden standinPad9\n"
-        "standinPad9:\n"
-        ".fill 16, 4, 0xd4200000\n"
-        ".previous\n");
-extern const u32 standinPad9[];
-#endif
-#endif
 /// Picks the nearest set bit in a 64-bit capability mask (for deterministic thread clamping).
 static s32 clampBitToMask(s32 want, u64 mask) {
     if (!mask) return want;
@@ -2537,6 +2627,81 @@ static s32 clampBitToMask(s32 want, u64 mask) {
         }
     }
     return best >= 0 ? best : want;
+}
+
+/// O(1) offset of the 16-byte-aligned CMIF data section inside a HIPC message.
+static inline u32 hipcDataOff(const u8* m) {
+    const u32 w0 = rd32(m);
+    const u32 w1 = rd32(m + 4);
+    u32 off = 8;
+    if (w1 >> 31) {
+        const u32 sd = rd32(m + 8);
+        off = 12 + ((sd & 1u) ? 8u : 0u) + 4u * (((sd >> 1) & 15u) + ((sd >> 5) & 15u));
+    }
+    off += 8u * ((w0 >> 16) & 15u) +
+           12u * (((w0 >> 20) & 15u) + ((w0 >> 24) & 15u) + ((w0 >> 28) & 15u));
+    return (off + 15u) & ~15u;
+}
+
+static inline int isFspInterceptCmd(u32 cmd) {
+    return cmd == 51u || cmd == 53u || cmd == 22u || cmd == 25u || cmd == 28u ||
+           cmd == 32u || cmd == 202u || cmd == 205u || cmd == 212u;
+}
+
+static u32 standinSendSync(u8* m, u64 size, u32 h, int user_buffer) {
+    if (STOOD_HANDLE(h)) return standinAnswer(m, h);
+    u32 saved = 0;
+    if (HST_SYNTH_HANDLE(h)) {
+        if (h == AOC_SYNTH_HANDLE) return aocTry(m, size, h, user_buffer, &saved) ? saved : 0xF601u;
+        if (h == HST_STORAGE_HANDLE || h == HST_ACCESSOR_HANDLE)
+            return appFnTry(m, size, h, user_buffer, &saved) ? saved : 0xF601u;
+        return 0xE401u;
+    }
+    if (SAVE_HANDLE(h)) return savesTry(m, size, h, user_buffer, &saved) ? saved : 0xF601u;
+
+    if (standinHost.active && htrackHas(app_fn_handles, 8, &app_fn_count, h)) {
+        if (appFnTry(m, size, h, user_buffer, &saved)) return saved;
+    }
+    if (standinAoc.active && aocTrackHas(h)) {
+        if (aocTry(m, size, h, user_buffer, &saved)) return saved;
+    }
+
+    const u32 w0 = rd32(m);
+    const u32 type = w0 & 0xFFFFu;
+    if (type == 4u || type == 6u) {
+        const u64 limit = user_buffer ? size : 0x100u;
+        const u32 raw = hipcDataOff(m);
+        if (raw + 16u <= limit) {
+            const u32 w_raw = rd32(m + raw);
+            const int is_plain = (w_raw == SFCI);
+            const int is_dom_hdr = !is_plain;
+            const u32 dom_obj = is_dom_hdr ? rd32(m + raw + 4u) : 0u;
+            const int is_dom_sfci = is_dom_hdr && (raw + 32u <= limit) && (rd32(m + raw + 16u) == SFCI);
+            const u32 cmd = is_plain ? rd32(m + raw + 8u) : (is_dom_sfci ? rd32(m + raw + 24u) : ~0u);
+            if (save_state || aoc_sd_ok) {
+                const int dom_save_obj = is_dom_hdr &&
+                    __atomic_load_n(&save_domain_active, __ATOMIC_RELAXED) && SAVE_OBJECT(dom_obj);
+                const int bare_fsp = !(w0 >> 16) && !(rd32(m + 4u) >> 31) && isFspInterceptCmd(cmd);
+                if ((dom_save_obj || bare_fsp) && savesTry(m, size, h, user_buffer, &saved)) {
+                    return saved;
+                }
+            }
+            if (standinDebug.debug_log ||
+                cmd == 1u ||
+                (standinHost.active &&
+                 ((cmd == 0u && htrackHas(app_oe_handles, 4, &app_oe_count, h)) ||
+                  (cmd == 20u && htrackHas(app_proxy_handles, 4, &app_proxy_count, h))))) {
+                return sendReal(m, size, h, user_buffer);
+            }
+        } else if (standinDebug.debug_log) {
+            return sendReal(m, size, h, user_buffer);
+        }
+        return user_buffer ? svcSendSyncRequestWithUserBuffer(m, size, h) : svcSendSyncRequest(h);
+    }
+    if (type == 17u || standinDebug.debug_log) {
+        return sendReal(m, size, h, user_buffer);
+    }
+    return user_buffer ? svcSendSyncRequestWithUserBuffer(m, size, h) : svcSendSyncRequest(h);
 }
 
 /// A patched system call: r holds x0-x7 in, and x0-x7 out.
@@ -2560,33 +2725,29 @@ __attribute__((visibility("hidden"))) void standinSvc(u64* r, u32 n) {
 #endif
     switch (n) {
     case 0x21: {
-        const u32 h = (u32)r[0];
-        u32 saved = 0;
-        if (STOOD_HANDLE(h)) r[0] = standinAnswer(tls(), h);
-        else if (appFnTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
-        else if (aocTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
-        else if (savesTry(tls(), 0x100, h, 0, &saved)) r[0] = saved;
-        else r[0] = sendReal(tls(), 0x100, h, 0);
+        r[0] = standinSendSync(tls(), 0x100u, (u32)r[0], 0);
         return;
     }
     case 0x22: {
         const u32 h = (u32)r[2];
         u8* m = (u8*)r[0];
-        u32 saved = 0;
-        if (STOOD_HANDLE(h)) r[0] = standinAnswer(m, h);
-        else if (r[1] >= 0x100 && appFnTry(m, r[1], h, 1, &saved)) r[0] = saved;
-        else if (r[1] >= 0x100 && aocTry(m, r[1], h, 1, &saved)) r[0] = saved;
-        else if (r[1] >= 0x100 && savesTry(m, r[1], h, 1, &saved)) r[0] = saved;
-        else r[0] = sendReal(m, r[1], h, 1);
+        const u64 sz = r[1];
+        if (!m || sz < 0x100u) {
+            r[0] = (STOOD_HANDLE(h) || HST_SYNTH_HANDLE(h) || SAVE_HANDLE(h))
+                       ? 0xE601u
+                       : svcSendSyncRequestWithUserBuffer(m, sz, h);
+            return;
+        }
+        r[0] = standinSendSync(m, sz, h, 1);
         return;
     }
     case 0x16: {
         const u32 h = (u32)r[0];
         if (HST_SYNTH_HANDLE(h)) { r[0] = 0; return; }
         aocTrackDel(h);
-        htrackDel(app_oe_handles, 4, h);
-        htrackDel(app_proxy_handles, 4, h);
-        htrackDel(app_fn_handles, 8, h);
+        htrackDel(app_oe_handles, 4, &app_oe_count, h);
+        htrackDel(app_proxy_handles, 4, &app_proxy_count, h);
+        htrackDel(app_fn_handles, 8, &app_fn_count, h);
         if (SAVE_HANDLE(h)) {  // the save's file system or AOC storage closed
             const u32 at = h & 0xFFFF;
             if (at < SAVE_SLOTS) {
@@ -2817,15 +2978,18 @@ static int install(void) {
         /* XOM (Perm_X without Perm_R): read code pages safely via ro:dmnt and close handles immediately */
         Service hen = {0}, dmnt = {0};
         Handle proc_h = INVALID_HANDLE;
-        static u32 xom_page[1024];
+        static u32 xom_page[16384];  /* 64 KiB read window (in .bss) */
+        int xom_abort = 0;
         if (R_SUCCEEDED(kaihenOpenHomebrewSession(&ro, &hen))) {
             if (R_SUCCEEDED(henGetProcessHandle(&hen, &proc_h)) && proc_h != INVALID_HANDLE) {
                 if (R_SUCCEEDED(kaihenOpenProcessMemoryService(&dmnt))) {
-                    for (u64 off = 0; off < info.size; off += sizeof xom_page) {
+                    for (u64 off = 0; off < info.size && !xom_abort; off += sizeof xom_page) {
                         u64 chunk = info.size - off;
                         if (chunk > sizeof xom_page) chunk = sizeof xom_page;
-                        if (R_FAILED(kaihenReadApplicationMemory(&dmnt, proc_h, info.addr + off, xom_page, (size_t)chunk)))
+                        if (R_FAILED(kaihenReadApplicationMemory(&dmnt, proc_h, info.addr + off, xom_page, (size_t)chunk))) {
+                            xom_abort = 1;
                             break;
+                        }
                         u64 cw = chunk / 4;
                         for (u64 k = 0; k < cw; k++) {
                             const u32 word = xom_page[k];
@@ -2834,11 +2998,10 @@ static int install(void) {
                             u32 which = 0;
                             while (which < ncount && numbers[which] != n) which++;
                             if (which == ncount) continue;
-                            if (found == MAX_SITES) { inst_found = found; break; }
+                            if (found == MAX_SITES) { inst_found = found; xom_abort = 1; break; }
                             work.sites[found] = info.addr + off + k * 4;
                             work.numbers[found++] = which;
                         }
-                        if (found == MAX_SITES) break;
                     }
                     serviceClose(&dmnt);
                 }
@@ -2846,6 +3009,7 @@ static int install(void) {
             }
             serviceClose(&hen);
         }
+        if (xom_abort) { serviceClose(&ro); return 0; }
     }
     inst_found = found;
     if (!found) { serviceClose(&ro); return 0; }
@@ -3195,7 +3359,7 @@ __attribute__((visibility("hidden"))) void standinInit(void) {
     // (test builds, make DIAG=n. 1: the module is loaded and does nothing. 2: the SDK's calls are patched and each goes to the
     // kernel as it came; no service is stood in for and no saves are served. 3: RO is opened and the process attached, nothing
     // written. The saves' folder is never read by these: the tool is to swap the saves, with its option off)
-    (void)standinAllowed.count, (void)standinSaves.title;  // (read, so that both stay in the file for the tool to find)
+    (void)standinSaves.title;  // (read, so that it stays in the file for the tool to find)
     // (a test build serves no saves: a game whose tool left them to the module is ended here, before it can save into the
     // title's own)
     if (standinSaves.dir[0]) svcExitProcess();
@@ -3250,7 +3414,7 @@ __attribute__((visibility("hidden"))) void standinInit(void) {
     }
     probeSay("the patched calls came back\n");
     diagWrite("/nx2/standin-diag-4.txt");
-#elif STANDIN_DIAG >= 6 && STANDIN_DIAG <= 9
+#elif STANDIN_DIAG == 6
     // (6: all of build 2's code and data in the file, and at run time only what build 3 does: whether a game that closes with
     // build 2 closes for what the module holds, as it is loaded, or for what it does)
     static volatile int never;
@@ -3260,12 +3424,6 @@ __attribute__((visibility("hidden"))) void standinInit(void) {
         serviceClose(&ro6);
     }
     if (never) install();
-#if STANDIN_DIAG == 8
-    if (never) never = (int)standinPad8[0];  // (kept in the file)
-#endif
-#if STANDIN_DIAG == 9
-    if (never) never = (int)standinPad9[0];
-#endif
 #elif STANDIN_DIAG == 3
     Service ro = {0};
     if (R_SUCCEEDED(openRo(&ro))) {

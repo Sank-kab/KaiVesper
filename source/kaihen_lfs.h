@@ -21,6 +21,25 @@ void vesper_kaihen_lfs_folder_id(uint64_t tid, char out_id[17]);
  * and (optionally) the 16-hex lowercase Host folder ID to `out_host_tid` (17 bytes). */
 bool vesper_kaihen_lfs_find_staged(const char* src_mount_dir, char* out_staged_dir, size_t out_len, char out_host_tid[17]);
 
+/* Pre-loaded snapshot of all active kaihen_lfs_*.cfg files for O(1) lookup during SD scans. */
+#define VESPER_MAX_STAGED_ENTRIES 16
+typedef struct {
+    char host_tid[17];
+    char src_dir[VESPER_MAX_PATH];
+    char content_dir[VESPER_MAX_PATH];
+} VesperLfsStagedEntry;
+
+typedef struct {
+    VesperLfsStagedEntry entries[VESPER_MAX_STAGED_ENTRIES];
+    size_t count;
+} VesperLfsStagedCache;
+
+void vesper_kaihen_lfs_load_staged_cache(VesperLfsStagedCache* cache);
+bool vesper_kaihen_lfs_lookup_staged(const VesperLfsStagedCache* cache,
+                                     const char* src_mount_dir,
+                                     char* out_staged_dir, size_t out_len,
+                                     char out_host_tid[17]);
+
 /* Checks if ANY game is currently staged by KaiVesper inside sdmc:/kaihen/contents/. */
 bool vesper_kaihen_lfs_has_any_active(char* out_name, size_t out_name_len);
 

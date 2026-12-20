@@ -10,7 +10,9 @@
 
 #define GUI_WIDTH  1280
 #define GUI_HEIGHT 720
-#define VESPER_VERSION_STR "0.7.0-beta"
+#ifndef VESPER_VERSION_STR
+#define VESPER_VERSION_STR "0.7.1-beta"
+#endif
 
 typedef struct {
     bool open;
@@ -58,8 +60,11 @@ void vesper_gui_render(KaiVesperTab active_tab,
                        VesperToastKind toast_kind,
                        bool busy);
 
-/* Touch hit-tests: return tab index (0..3) or -1; card/row index or -1. */
+/* Touch hit-tests: return index or -1 (patch_row returns -2 if tap is outside modal). */
 int vesper_gui_hit_test_tab(int tx, int ty);
 int vesper_gui_hit_test_section(const VesperCatalog* cat, int tx, int ty);
 int vesper_gui_hit_test_card(const VesperCatalog* cat, size_t host_idx, size_t prof_idx, int tx, int ty);
+int vesper_gui_hit_test_host_filter(int tx, int ty);
 int vesper_gui_hit_test_host_row(size_t filtered_count, size_t ct_idx, int tx, int ty);
+int vesper_gui_hit_test_system_item(int tx, int ty);
+int vesper_gui_hit_test_patch_row(const VesperProfile* p, size_t sel_idx, int tx, int ty);
