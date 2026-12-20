@@ -795,6 +795,7 @@ static void render_hosts_view(uint32_t* fb, uint32_t sp,
                            bg, cur ? accent : COL_BORDER, cur ? accent : COL_MUTED);
         px += pw + 8;
     }
+    draw_text_aa(fb, sp, &FONT_SM, px + 4, 38, "[X / </>]", COL_DIM);
 
     /* 3 Active Host Slot Mini-Cards (SW1 | SW2 | S2E) */
     const int gap = 12;
@@ -845,7 +846,7 @@ static void render_hosts_view(uint32_t* fb, uint32_t sp,
         draw_card(fb, sp, LIST_X, HOSTS_Y, ROW_W, 160, 16, 1, COL_BORDER, COL_CARD, true);
         draw_text_aa(fb, sp, &FONT_MD, LIST_X + 32, HOSTS_Y + 36, "No installed titles match this filter", COL_AMBER);
         draw_text_aa(fb, sp, &FONT_SM, LIST_X + 32, HOSTS_Y + 82,
-                     "Press [X] or tap a filter pill above (All / SW1 / SW2 / S2E), or press [Y] to rescan.", COL_MUTED);
+                     "Press [X], [</>] or [ZR], or tap a filter pill above (All / SW1 / SW2 / S2E).", COL_MUTED);
         return;
     }
 
@@ -1405,7 +1406,7 @@ void vesper_gui_render(KaiVesperTab active_tab,
         bx += draw_btn_hint(fb, sp, bx, by, "Y", COL_CARD, COL_TEXT, "Refresh", COL_MUTED);
     } else if (active_tab == TAB_HOSTS) {
         bx += draw_btn_hint(fb, sp, bx, by, "A", COL_CYAN, COL_BG, "Set as Host", COL_TEXT);
-        bx += draw_btn_hint(fb, sp, bx, by, "X", COL_PURPLE_BG, COL_PURPLE, "Cycle Filter", COL_TEXT);
+        bx += draw_btn_hint(fb, sp, bx, by, "X / </>", COL_PURPLE_BG, COL_PURPLE, "Filter", COL_TEXT);
         bx += draw_btn_hint(fb, sp, bx, by, "Y", COL_CARD, COL_TEXT, "Rescan", COL_MUTED);
     } else if (active_tab == TAB_SYSTEM) {
         bx += draw_btn_hint(fb, sp, bx, by, "A", COL_CYAN, COL_BG, "Toggle / Run", COL_TEXT);

@@ -6,7 +6,7 @@ $(error "Please set DEVKITPRO in your environment (build inside ounce-devkit Doc
 endif
 
 TARGET  := kaivesper
-VERSION := 0.7.1-beta
+VERSION := 0.7.2-beta
 BUILD   := build
 PREFIX  := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-
 include $(DEVKITPRO)/libounce/switch2_cpu.mk

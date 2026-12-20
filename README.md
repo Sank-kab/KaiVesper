@@ -1,6 +1,6 @@
 # KaiVesper
 
-**Native Switch 2 hbmenu application (`kaivesper.nro`) for `kaiHEN 20261208-v14` (20261201.1+) Built-in LayeredFS** — by **sank-kab** *(v0.7.1-beta)*
+**Native Switch 2 hbmenu application (`kaivesper.nro`) for `kaiHEN 20261208-v14` (20261201.1+) Built-in LayeredFS** — by **sank-kab** *(v0.7.2-beta)*
 
 > [!TIP]
 > ### New to KaiVesper? Start Here — Complete Step-by-Step Beginner's Guide!
@@ -27,8 +27,8 @@
 
 
 > [!IMPORTANT]
-> ### Upgrading to `v0.7.1-beta` (Redesigned 720p UI + Low-Overhead Stand-in + Security/Stability Hardening)
-> Coming from **`v0.7.0-beta`**, `v0.6.x`, `v0.5.x`, or older? Your existing games and saves are preserved — follow the steps in **[How to Upgrade from Older Versions](#how-to-upgrade-from-older-versions-v070-beta--v06x--v05x)** below. **Important:** rebuild patched **`kaiHEN 20261208-v14`** in **KaiVesper-Prep `v0.7.2-beta`**, **reboot your Switch 2 once**, and **re-activate your active game** in KaiVesper so the updated `v0.7.1-beta` Stand-in module (zero-FP/NEON 192 B SVC hook frame, `SAVE_HANDLE` collision fix, multi-thread safety) is injected.
+> ### Upgrading to `v0.7.2-beta` (Redesigned 720p UI + Low-Overhead Stand-in + Security/Stability Hardening)
+> Coming from **`v0.7.1-beta`**, **`v0.7.0-beta`**, `v0.6.x`, `v0.5.x`, or older? Your existing games and saves are preserved — follow the steps in **[How to Upgrade from Older Versions](#how-to-upgrade-from-older-versions-v071-beta--v070-beta--v06x--v05x)** below. *(If you are already on `v0.7.1-beta`, simply replace `SD:/switch/kaivesper.nro` — `v0.7.2-beta` adds `Left`/`Right`/`ZR` controller shortcuts and clearer `[X / </>]` hints for the Hosts tab filter pills.)* If upgrading from `v0.7.0-beta` or older, also rebuild patched **`kaiHEN 20261208-v14`** in **KaiVesper-Prep `v0.7.2-beta`**, **reboot your Switch 2 once**, and **re-activate your active game** in KaiVesper so the updated Stand-in module (zero-FP/NEON 192 B SVC hook frame, `SAVE_HANDLE` collision fix, multi-thread safety) is injected.
 
 ---
 
@@ -56,7 +56,7 @@ Pairs seamlessly with **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-P
     - Supports packed `exefs.nsp` + `romfs.bin`, loose unencrypted `exefs/` (preserving the Host's signed `main.npdm` while dynamically merging unsigned `META` `RemoteMemorySize`, `SystemResourceSize`, `MainThreadStackSize`, `EnableAliasRegionExtraSize`, and 32-bit flags from `exefs/meta.bin` in RAM and stubbing unused Host `subsdk*` modules), automatic **`romfs.replace`** for instant `< 1 ms` full-game mounting on `kaiHEN 20261201.1+`, loose `romfs/` (auto-packed once into `romfs.bin` directly on-console with live progress!), **FAT32 split `romfs.bin/` (`00`, `01`, …)** *(experimental — not yet tested on physical FAT32 microSD hardware)*, and `exefs_patches/` (`.ips`, `.ips32`, `.pchtxt`).
   - **Hosts:**
     - Automatically enumerates installed **Switch 1 (`01...`)**, native **Switch 2 (`04...`)**, and **Switch 2 Edition (`S2E`)** applications via `ns` + `ncm` (requiring actual Switch 2 base or patch + Upgrade Pack content, avoiding false positives on SW1 games with SW2 compatibility patches) with their **real console icons** (including FW 20/21+ compressed NACP titles and large Switch 2 control data).
-    - **3 Independent Host Slots (`SW1` | `SW2` | `S2E`):** shown in 3 color-coded summary cards and persisted in `sdmc:/vesper/hosts.cfg`, with touch-clickable **`All | SW1 | SW2 | S2E`** filter pills (also cycled with **`[X]`**). Native `SW2` games automatically route to your `SW2` Host while `S2E` games automatically route to your `S2E` Host — zero manual Host switching!
+    - **3 Independent Host Slots (`SW1` | `SW2` | `S2E`):** shown in 3 color-coded summary cards and persisted in `sdmc:/vesper/hosts.cfg`, with touch-clickable **`All | SW1 | SW2 | S2E`** filter pills (also cycled with **`[X]`**, **`Left`/`Right`**, or **`[ZR]`**). Native `SW2` games automatically route to your `SW2` Host while `S2E` games automatically route to your `S2E` Host — zero manual Host switching!
     - **Host Quality & Capabilities Chips:** grades every installed title (`Best Host` / `Manual Logo` / `Good Host` / `Limited`) and displays its real `NACP` capabilities as crisp micro-chips (`Auto Logo`, `Save MB`, `Cache`, `LDN`, `BCAT`).
   - **Saves & System:**
     - **2-Column Interactive Controls (Controller + Touch) with Live Contextual Help:** organized into **Save Protection & Stand-in** and **kaiHEN & Boot Config** with real ON/OFF pill switches and a live description bar explaining the highlighted setting.
@@ -76,7 +76,7 @@ Pairs seamlessly with **[KaiVesper-Prep](https://github.com/Sank-kab/KaiVesper-P
 
 ---
 
-## How to Upgrade from Older Versions (`v0.7.0-beta` / `v0.6.x` / `v0.5.x`)
+## How to Upgrade from Older Versions (`v0.7.1-beta` / `v0.7.0-beta` / `v0.6.x` / `v0.5.x`)
 
 Follow these steps in order for a smooth upgrade (your existing games and saves are preserved):
 
@@ -91,10 +91,10 @@ Follow these steps in order for a smooth upgrade (your existing games and saves 
    - **Reboot your Switch 2 completely once** before launching the new `kaiHEN` (an older `kaiHEN` resident stays in RAM until reboot!).
 4. **(Recommended) Re-patch existing SD games & re-activate active titles:**
    - In KaiVesper-Prep `v0.7.2-beta`, select your **MicroSD drive** (or Switch 2 over USB **Kai-MTP Turbo** / OunceMTP) and click **`Patch Existing SD Games`** (takes seconds, never touches `romfs.bin`).
-   - In **KaiVesper** on Switch 2, **re-select your active game** (toggle Stock `[X]` and press `[A]` again, or swap games) so the updated `v0.7.1-beta` Stand-in `subsdk` is injected into `exefs/`.
+   - In **KaiVesper** on Switch 2, **re-select your active game** (toggle Stock `[X]` and press `[A]` again, or swap games) so the updated `v0.7.2-beta` Stand-in `subsdk` is injected into `exefs/`.
 5. **Check your Hosts in KaiVesper (`SW1` / `SW2` / `S2E`):**
    - Open **KaiVesper** on Switch 2 → **`Hosts`** tab (`[R]`).
-   - Make sure you have a **native `SW2` Host** selected for standard Switch 2 games, an **`S2E` Host** selected if you run Switch 2 Edition profiles, and an **`SW1` Host** for Switch 1 games. *(Titles marked `Host requires NSO/Online Auth` (`startAcc=2`) require an online license check and cannot boot offline; titles with `Manual Logo`, `StartupUserAccount=0`, `VideoCapture=0`, or mismatched `RemoteMemorySize`/`SystemResourceSize` are handled automatically by `v0.7.1-beta` + patched `kaiHEN 20261208-v14`!)*
+   - Make sure you have a **native `SW2` Host** selected for standard Switch 2 games, an **`S2E` Host** selected if you run Switch 2 Edition profiles, and an **`SW1` Host** for Switch 1 games. *(Titles marked `Host requires NSO/Online Auth` (`startAcc=2`) require an online license check and cannot boot offline; titles with `Manual Logo`, `StartupUserAccount=0`, `VideoCapture=0`, or mismatched `RemoteMemorySize`/`SystemResourceSize` are handled automatically by `v0.7.2-beta` + patched `kaiHEN 20261208-v14`!)*
 6. **Launch your games — legacy saves migrate automatically:**
    - With **SD Direct Saves** enabled (default), the first time you load an existing game KaiVesper automatically copies your old save from `sdmc:/vesper/saves/` into `sdmc:/vesper/sd_saves/<game>/<uid>/` and safely restores `_stock` on your Host's NAND if an older swap was active.
    - If you prefer the old NAND save-swap behavior, you can toggle **SD Direct Saves** OFF anytime in **Saves & System**.
@@ -135,9 +135,9 @@ Follow these steps in order for a smooth upgrade (your existing games and saves 
 | **`L` / `R`** (or Touch sidebar) | Switch tabs (**Games**, **Hosts**, **Saves & System**, **Guide**) |
 | **D-Pad / Left Stick / Touch** | Navigate game or host rows |
 | **`A`** | Load / Move to Host / Hot-Swap — press again when `ACTIVE` to **Quick Launch** *(Games)* · Set active `SW1` / `SW2` / `S2E` Host *(Hosts)* · Toggle / Execute highlighted tile (`Service Stand-in`, `SD Direct Saves`, `Auto Save-Swap`, `Restore _stock`, `Factory Backup`, `kaihen.ini`) *(Saves & System)* |
-| **Right (`>`)** | Open **Mod & IPS Patch Manager** for the highlighted game (`A` toggles ON/OFF, `B` closes) *(Games)* |
-| **`X`** | Return to Stock Mode without reboot *(Games)* · Filter `All / SW1 / SW2 / S2E` *(Hosts)* · Restore `_stock` save *(Saves & System)* |
-| **`ZR`** (or Touch section pills) | Switch between **`SW2` / `S2E` / `SW1`** sections *(Games & Saves)* |
+| **Right (`>`) / Left (`<`)** | Open **Mod & IPS Patch Manager** for the highlighted game (`A` toggles ON/OFF, `B` closes) *(Games)* · Cycle `All / SW1 / SW2 / S2E` filter *(Hosts)* |
+| **`X`** | Return to Stock Mode without reboot *(Games)* · Cycle `All / SW1 / SW2 / S2E` filter *(Hosts)* · Restore `_stock` save *(Saves & System)* |
+| **`ZR`** (or Touch pills) | Switch between **`SW2` / `S2E` / `SW1`** sections *(Games & Saves)* · Cycle `All / SW1 / SW2 / S2E` filter *(Hosts)* |
 | **`ZL`** | Switch user account |
 | **`B`** | Safe read-only FS & Save diagnostic check |
 | **`Y`** | Refresh microSD catalog & console title list |
@@ -149,7 +149,7 @@ Follow these steps in order for a smooth upgrade (your existing games and saves 
 ## Troubleshooting
 
 - **"The software was closed because an error occurred" immediately on launch:**
-  Because KaiVesper preserves the Host title's signed `main.npdm`, the loaded game inherits the Host's signed `KAC`/`ACID` kernel capabilities. With **`v0.7.1-beta` + rebuilt patched `kaiHEN 20261208-v14`**, `Manual Logo`, `StartupUserAccount=0`, `VideoCapture=0`, single-language Hosts, and mismatched `RemoteMemorySize`/`SystemResourceSize` are handled automatically! If a game still fails to boot:
+  Because KaiVesper preserves the Host title's signed `main.npdm`, the loaded game inherits the Host's signed `KAC`/`ACID` kernel capabilities. With **`v0.7.2-beta` + rebuilt patched `kaiHEN 20261208-v14`**, `Manual Logo`, `StartupUserAccount=0`, `VideoCapture=0`, single-language Hosts, and mismatched `RemoteMemorySize`/`SystemResourceSize` are handled automatically! If a game still fails to boot:
   1. Make sure you rebuilt patched `kaiHEN 20261208-v14` with KaiVesper-Prep `v0.7.2-beta` and **rebooted Switch 2 once**.
   2. Avoid NSO online-auth Hosts (`startAcc=2`) and titles requiring special hardware/CUDA/TensorRT kernel capabilities not granted by your Host's signed `KAC`.
   3. Set **`Service Stand-in`** to **`ON + Log`** in **Saves & System**, re-activate the game, launch once, and inspect `SD:/vesper/standin.log` and `SD:/vesper/host_npdm_audit.txt`.

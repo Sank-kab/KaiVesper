@@ -301,7 +301,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        /* Hosts Tab actions: [A] Set as Host, [X] Cycle Filter, [Y] Rescan */
+        /* Hosts Tab actions: [A] Set as Host, [X]/[Left]/[Right]/[ZR] Cycle Filter, [Y] Rescan */
         if (tab == TAB_HOSTS) {
             if ((kDown & HidNpadButton_A) && filtered_ct_count > 0) {
                 const VesperConsoleTitle* t = &cc->titles[filtered_ct[ct_idx]];
@@ -322,8 +322,11 @@ int main(int argc, char** argv) {
                     kind = TOAST_ERR;
                 }
                 dirty = true;
-            } else if (kDown & HidNpadButton_X) {
-                host_filter = (HostFilterMode)((host_filter + 1) % 4);
+            } else if (kDown & (HidNpadButton_X | HidNpadButton_ZR |
+                                HidNpadButton_Right | HidNpadButton_StickLRight |
+                                HidNpadButton_Left | HidNpadButton_StickLLeft)) {
+                bool prev = (kDown & (HidNpadButton_Left | HidNpadButton_StickLLeft)) != 0;
+                host_filter = (HostFilterMode)((host_filter + (prev ? 3u : 1u)) % 4u);
                 ct_idx = 0;
                 filter_dirty = true;
                 snprintf(status, sizeof(status), "Filter: %s",

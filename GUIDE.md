@@ -1,4 +1,4 @@
-# KaiVesper (`v0.7.1-beta`) & KaiVesper-Prep (`v0.7.2-beta`) — Complete Beginner's Guide
+# KaiVesper (`v0.7.2-beta`) & KaiVesper-Prep (`v0.7.2-beta`) — Complete Beginner's Guide
 
 Welcome! This step-by-step tutorial walks you through setting up **KaiVesper** (Switch 2 app) and **KaiVesper-Prep** (Windows companion app) from scratch, even if it is your very first time using Switch 2 homebrew.
 
@@ -79,7 +79,7 @@ Open **Tab 3 — `kaiHEN Setup`** in the left sidebar of KaiVesper-Prep.
 1. Insert your Switch 2 microSD card into your PC (or connect Switch 2 via USB running **[`Kai-MTP`](https://github.com/Sank-kab/Kai-MTP)** / OunceMTP).
 2. In the **Target Switch 2 / MicroSD** card in the left sidebar, click the refresh icon and select your SD drive or **`MTP: Nintendo Switch 2`**.
 3. Click **`Update kaivesper.nro`** right below the selector.
-   - This downloads the latest official `kaivesper.nro` (`v0.7.1-beta`) directly into `SD:/switch/kaivesper.nro`.
+   - This downloads the latest official `kaivesper.nro` (`v0.7.2-beta`) directly into `SD:/switch/kaivesper.nro`.
 
 ### 2C. Choose Your Exploit Mode (Step 2 in `kaiHEN Setup`)
 
@@ -164,7 +164,7 @@ Safely eject the microSD card and put it back into your Switch 2 (or unplug USB 
    - Purple **`SW1 HOST`** — Host for Switch 1 games
    - Cyan **`SW2 HOST`** — Host for native Switch 2 games
    - Green **`S2E HOST`** — Host for Switch 2 Edition games
-4. Press **`[X]`** (or tap the **`All | SW1 | SW2 | S2E`** filter pills on the touchscreen) to filter the list.
+4. Press **`[X]`**, **`Left` / `Right`**, or **`[ZR]`** (or tap the **`All | SW1 | SW2 | S2E`** filter pills on the touchscreen) to filter the list.
 5. Look at the quality chip under each installed title:
    - **Green (`Best Host` + `Auto Logo`)** — ideal choice!
    - **Amber (`Manual Logo` / `Good Host`)** — works fine as long as your games were prepared/patched with KaiVesper-Prep.
@@ -220,9 +220,9 @@ Safely eject the microSD card and put it back into your Switch 2 (or unplug USB 
 ## Upgrading from Older Versions (`v0.7.1` / `v0.7.0` / `v0.6.x` / `v0.5.x`)
 
 1. **(Optional) Back up saves:** click **`Backup Saves`** in KaiVesper-Prep's left sidebar.
-2. **Update both apps:** download **`KaiVesper-Prep v0.7.2-beta`** and update **`kaivesper.nro`** (`v0.7.1-beta`, via `SD:/switch/kaivesper.nro` or 1-click **`Update kaivesper.nro`**).
+2. **Update both apps:** download **`KaiVesper-Prep v0.7.2-beta`** and update **`kaivesper.nro`** (`v0.7.2-beta`, via `SD:/switch/kaivesper.nro` or 1-click **`Update kaivesper.nro`**).
 3. **Rebuild patched `kaiHEN 20261208-v14` *(recommended!)*:** click **`Patch & Build kaiHEN 20261208-v14`** in Tab 3 (and **`Install kaiHEN to SD`** via MicroSD or USB MTP if using Civ VII), then **reboot your Switch 2 once** so protocol v14 (PR #63/#65/#70) and the optimized bidirectional `RemoteMemorySize` / `SystemResourceSize` & XOM/ShadowStack merge load cleanly.
-4. **Re-patch existing SD games & re-activate active titles:** select your MicroSD (or USB MTP) and click **`Patch Existing SD Games`** (takes seconds — never touches `romfs.bin`). Then in **KaiVesper** on Switch 2, re-select your active game so the updated `v0.7.1-beta` Stand-in module is injected. *(If a Switch 2 game pre-baked by `v0.6.0-beta` still closes on launch due to an older non-BTI `ProfanityFilter` patch, either disable its `.ips32` in KaiVesper's `[>]` Patch Manager or restore a clean `exefs/sdk` and re-patch.)*
+4. **Re-patch existing SD games & re-activate active titles:** select your MicroSD (or USB MTP) and click **`Patch Existing SD Games`** (takes seconds — never touches `romfs.bin`). Then in **KaiVesper** on Switch 2, re-select your active game so the updated `v0.7.2-beta` Stand-in module is injected. *(If a Switch 2 game pre-baked by `v0.6.0-beta` still closes on launch due to an older non-BTI `ProfanityFilter` patch, either disable its `.ips32` in KaiVesper's `[>]` Patch Manager or restore a clean `exefs/sdk` and re-patch.)*
 5. **Check your 3 Host slots:** open KaiVesper → **Hosts** (`[R]`) and confirm your `SW1`, native `SW2`, and `S2E` Hosts *(avoid `Host requires NSO/Online Auth` titles; `Manual Logo`, `StartupUserAccount=0`, `VideoCapture=0`, and mismatched memory budgets are handled automatically!)*.
 6. **Launch:** your old saves in `/vesper/saves/` automatically migrate to `/vesper/sd_saves/` on first launch!
 
@@ -236,7 +236,7 @@ Safely eject the microSD card and put it back into your Switch 2 (or unplug USB 
   3. Make sure you are running our **patched `kaiHEN 20261208-v14`** rebuilt with KaiVesper-Prep `v0.7.2-beta` (check **Saves & System** in KaiVesper — it should say **`Patched (MetaMerge + DirectRomfs)`**).
   4. Try switching to a full-sized offline retail **`Best Host`** in the **Hosts** tab (avoid NSO online-auth apps; titles requiring special hardware/CUDA/TensorRT kernel capabilities may still require a Host whose signed `KAC` grants them).
 - **Nintendo / Switch boot logo stays stuck over the game:**
-  - Make sure **Service Stand-in** is **`ON`** in **Saves & System** (`v0.7.1-beta` automatically invokes `FinishStartupLogo` on `Manual Logo` Hosts), or run **`Patch Existing SD Games`** in KaiVesper-Prep `v0.7.2-beta`.
+  - Make sure **Service Stand-in** is **`ON`** in **Saves & System** (`v0.7.2-beta` automatically invokes `FinishStartupLogo` on `Manual Logo` Hosts), or run **`Patch Existing SD Games`** in KaiVesper-Prep `v0.7.2-beta`.
 - **"Old stock kaiHEN detected" or "Stock LFS (Limited)":**
   - Rebuild patched `kaiHEN 20261208-v14` in KaiVesper-Prep Tab 3, install/launch it, and reboot your Switch 2 once before launching it.
 - **Game has no cover icon (only 2 letters):**
